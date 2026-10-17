@@ -1,0 +1,11 @@
+build/
+cmake-build-*/
+.vscode/
+.idea/
+__pycache__/
+*.pyc
+.venv/
+node_modules/
+dist/
+.env
+data/raw/
