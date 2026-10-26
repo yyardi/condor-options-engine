@@ -5,13 +5,16 @@ symbol, expiration, strike, right, created, bid, ask, bid_size, ask_size,
 open, high, low, close, volume. Strike is already in dollars and right is
 "CALL" or "PUT". `created` is when ThetaData built the EOD report (17:15 ET),
 so its date is the quote date.
+
+Output column names follow docs/interface.md: an option is identified by
+underlying, expiry, right ("C" / "P"), strike.
 """
 
 import pandas as pd
 
 
 KEEP = [
-    "symbol", "quote_date", "expiry", "strike", "option_type",
+    "underlying", "quote_date", "expiry", "strike", "right",
     "bid", "ask", "bid_size", "ask_size", "mid", "spread", "dte",
     "open", "high", "low", "close", "volume",
 ]
@@ -25,9 +28,10 @@ def load_chain(path):
     """
     df = pd.read_csv(path)
 
+    df["underlying"] = df["symbol"]
     df["quote_date"] = pd.to_datetime(df["created"].str[:10])
     df["expiry"] = pd.to_datetime(df["expiration"])
-    df["option_type"] = df["right"].str.lower()
+    df["right"] = df["right"].map({"CALL": "C", "PUT": "P"})
 
     df["mid"] = (df["bid"] + df["ask"]) / 2.0
     df["spread"] = df["ask"] - df["bid"]
@@ -37,7 +41,7 @@ def load_chain(path):
     df = df[~bad]
 
     df = df[KEEP]
-    df = df.sort_values(["quote_date", "expiry", "strike", "option_type"])
+    df = df.sort_values(["quote_date", "expiry", "strike", "right"])
     return df.reset_index(drop=True)
 
 

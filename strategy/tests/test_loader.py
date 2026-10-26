@@ -15,9 +15,9 @@ def chain():
 
 
 def test_columns(chain):
-    for col in ["symbol", "quote_date", "expiry", "strike", "option_type", "bid", "ask", "mid", "spread", "dte"]:
+    for col in ["underlying", "quote_date", "expiry", "strike", "right", "bid", "ask", "mid", "spread", "dte"]:
         assert col in chain.columns
-    assert "right" not in chain.columns
+    assert "symbol" not in chain.columns
     assert "created" not in chain.columns
 
 
@@ -27,8 +27,9 @@ def test_dates_are_parsed(chain):
     assert set(chain["quote_date"].dt.strftime("%Y-%m-%d")) == {"2025-10-13", "2025-10-14"}
 
 
-def test_option_type_is_call_or_put(chain):
-    assert set(chain["option_type"]) == {"call", "put"}
+def test_right_is_c_or_p(chain):
+    # matches docs/interface.md
+    assert set(chain["right"]) == {"C", "P"}
 
 
 def test_strikes_in_dollars(chain):
@@ -51,7 +52,7 @@ def test_bad_rows_are_dropped(chain):
 
 
 def test_mid_and_spread(chain):
-    row = chain[(chain["quote_date"] == "2025-10-13") & (chain["expiry"] == "2025-10-17") & (chain["strike"] == 640.0) & (chain["option_type"] == "put")].iloc[0]
+    row = chain[(chain["quote_date"] == "2025-10-13") & (chain["expiry"] == "2025-10-17") & (chain["strike"] == 640.0) & (chain["right"] == "P")].iloc[0]
     assert row["bid"] == pytest.approx(0.60)
     assert row["ask"] == pytest.approx(0.61)
     assert row["mid"] == pytest.approx(0.605)

@@ -29,6 +29,8 @@ So the free tier goes back at least three years. Near the money it's clean: for 
 
 **Free tier, what doesn't work.** Requesting 2020-03-16 to 03-20 fails with `PERMISSION_DENIED: Requesting options history requiring a VALUE subscription`. So March 2020 is paid-only. The docs page marks the endpoint "Free" but the server gates by date range.
 
+This answers the open question in `docs/interface.md`: yes, ThetaData has expired contracts with closing bid/ask, so `CHAIN` events can be built from it in backtest mode.
+
 **Greeks.** `option_history_greeks_eod()` exists but we haven't tested whether it's on the free tier. Current plan is to compute IV and Greeks ourselves from `mid` and the underlying close using Sumanth's `implied_vol()`, which keeps us on the free tier regardless.
 
 **Upgrade option.** Value tier is $40/month, 6 years of history (covers March 2020), cancel anytime. If we decide the backtest needs a stress period, one month of Value during the backtest phase is the cheapest route. Decision deferred until the strategy is far enough along to need it.
@@ -66,7 +68,8 @@ ask_size, ask_exchange, ask, ask_condition
 |---|---|---|
 | `created` | `quote_date` | date part only |
 | `expiration` | `expiry` | parsed to datetime |
-| `right` | `option_type` | lowercased: `call` / `put` |
+| `symbol` | `underlying` | rename, to match `docs/interface.md` |
+| `right` | `right` | `CALL` / `PUT` → `C` / `P`, to match `docs/interface.md` |
 | — | `mid` | `(bid + ask) / 2` |
 | — | `spread` | `ask - bid` |
 | — | `dte` | days from `quote_date` to `expiry` |
