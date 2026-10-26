@@ -1,0 +1,80 @@
+# Historical options data
+
+What the backtester needs, what ThetaData actually gives us on the free tier, and how raw files get into the strategy code.
+
+## What the strategy needs
+
+For every trading day in the backtest window, for SPY (later QQQ and XSP):
+
+- every listed expiration and strike, calls and puts, **including contracts that have since expired**
+- end-of-day **bid and ask**, not just last trade. Most strikes don't trade every day, so "last" is stale.
+- enough to pick strikes by delta: either vendor Greeks or the inputs to compute them ourselves with `analytics/black_scholes.py`
+- no large gaps, and ideally one stress period
+
+## ThetaData: what we found
+
+Account created, free tier, tested 2026-10-26.
+
+**Access.** Their `thetadata` Python library (`pip install thetadata`, needs Python 3.12+) talks to their servers directly over gRPC. No Theta Terminal needed. Auth is an API key from the portal, read from a `.env` file at the repo root (gitignored).
+
+**Free tier, what works.** `option_history_eod()` returns one row per contract per day with open/high/low/close, volume, and the closing NBBO bid/ask with sizes. Confirmed working for:
+
+| window | rows (SPY, max 60 dte) | rows with bid = 0 |
+|---|---|---|
+| 2025-10-13 to 10-17 | 23,238 | 1,985 (8.5%) |
+| 2024-10-13 to 10-17 | 18,166 | 2,517 (13.9%) |
+| 2023-10-13 to 10-17 | 12,932 | 1,840 (14.2%) |
+
+So the free tier goes back at least three years. Near the money it's clean: for Oct 2025, strikes 640 to 700 had 547 of 8,962 rows with no bid (6%), and those are almost all deep OTM or 0-dte contracts we wouldn't trade anyway.
+
+**Free tier, what doesn't work.** Requesting 2020-03-16 to 03-20 fails with `PERMISSION_DENIED: Requesting options history requiring a VALUE subscription`. So March 2020 is paid-only. The docs page marks the endpoint "Free" but the server gates by date range.
+
+**Greeks.** `option_history_greeks_eod()` exists but we haven't tested whether it's on the free tier. Current plan is to compute IV and Greeks ourselves from `mid` and the underlying close using Sumanth's `implied_vol()`, which keeps us on the free tier regardless.
+
+**Upgrade option.** Value tier is $40/month, 6 years of history (covers March 2020), cancel anytime. If we decide the backtest needs a stress period, one month of Value during the backtest phase is the cheapest route. Decision deferred until the strategy is far enough along to need it.
+
+## Open questions
+
+- [ ] How far back exactly does free go? Binary search between 2020 and 2023.
+- [ ] Is `option_history_greeks_eod()` free? Try it once.
+- [ ] Rate limits: four 5-day pulls in a row worked with no throttling. Haven't tried a full year yet.
+- [ ] Underlying price for computing Greeks: need SPY close per day, probably `stock_history_eod()`.
+
+## Raw file format
+
+`scripts/pull_chain.py START END [--symbol SPY] [--max-dte 60]` writes `data/raw/<symbol>_<start>_<end>.csv` (gitignored). Columns straight from the API:
+
+```
+symbol, expiration, strike, right, created, last_trade,
+open, high, low, close, volume, count,
+bid_size, bid_exchange, bid, bid_condition,
+ask_size, ask_exchange, ask, ask_condition
+```
+
+- `strike` is in dollars
+- `right` is `CALL` or `PUT`
+- `created` is the timestamp the EOD report was built (17:15 ET), so its date is the quote date
+- `bid = 0` means no bid on the close
+
+`strategy/tests/data/spy_sample.csv` is 90 real rows from the Oct 2025 pull (two quote dates, two expirations, strikes 640 to 690 in steps of 5), plus two deep-OTM rows with `bid = 0` so the filtering gets tested.
+
+## Loader
+
+`strategy/loader.py`:
+
+| raw | loaded | change |
+|---|---|---|
+| `created` | `quote_date` | date part only |
+| `expiration` | `expiry` | parsed to datetime |
+| `right` | `option_type` | lowercased: `call` / `put` |
+| — | `mid` | `(bid + ask) / 2` |
+| — | `spread` | `ask - bid` |
+| — | `dte` | days from `quote_date` to `expiry` |
+
+Rows with `bid = 0` or `bid > ask` are dropped. Exchange and condition columns are not kept. `chain_on(df, date, expiry)` filters to one day / one expiry.
+
+Run the tests from the repo root:
+
+```
+python -m pytest strategy
+```
