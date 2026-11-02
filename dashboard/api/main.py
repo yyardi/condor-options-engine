@@ -1,17 +1,21 @@
 """Condor dashboard API.
 
-Serves engine state to the web dashboard. /positions returns the same shape as
-the POSITION.<strategy_id> message in interface.md section 3.3. For now the data
-is fake, so the frontend can be built before the engine is publishing.
+Reads engine state from Postgres (written by subscriber.py) and serves it to the
+web dashboard. /positions returns the same shape as the POSITION.<strategy_id>
+message in interface.md section 3.3; /orders returns the latest state of each order.
 """
 
+from collections.abc import Iterator
 from typing import Literal
 
-from fastapi import FastAPI
+import psycopg
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-app = FastAPI(title="Condor Dashboard API", version="0.1.0")
+from db import connect, int_to_price
+
+app = FastAPI(title="Condor Dashboard API", version="0.2.0")
 
 # The Vite dev server runs on a different port, so the browser needs CORS.
 app.add_middleware(
@@ -20,6 +24,22 @@ app.add_middleware(
     allow_methods=["GET"],
     allow_headers=["*"],
 )
+
+OrderState = Literal[
+    "NEW", "RISK_REJECTED", "SENT", "REJECTED", "ACKED",
+    "PARTIAL", "FILLED", "CANCEL_REQUESTED", "CANCELLED",
+]
+
+
+def get_conn() -> Iterator[psycopg.Connection]:
+    try:
+        conn = connect()
+    except psycopg.OperationalError as e:
+        raise HTTPException(status_code=503, detail=f"database unavailable: {e}") from e
+    try:
+        yield conn
+    finally:
+        conn.close()
 
 
 class Instrument(BaseModel):
@@ -39,40 +59,98 @@ class Position(BaseModel):
 
 class PositionMessage(BaseModel):
     v: int = 1
-    ts: int  # nanoseconds since Unix epoch, UTC
+    ts: int  # nanoseconds since Unix epoch, UTC; 0 if nothing received yet
     strategy_id: str
     positions: list[Position]
     realized_pnl: float
 
 
-def _leg(right: str, strike: float, qty: int, avg_price: float) -> Position:
-    return Position(
-        instrument=Instrument(underlying="SPY", expiry="2026-11-06", right=right, strike=strike),
-        qty=qty,
-        avg_price=avg_price,
-    )
-
-
-# The SPY iron condor from the CREATE_ORDER example in interface.md:
-# short 630P / long 628P, short 670C / long 672C.
-FAKE_POSITIONS = PositionMessage(
-    ts=1761436800000000000,
-    strategy_id="condor",
-    positions=[
-        _leg("P", 628.0, 1, 0.80),
-        _leg("P", 630.0, -1, 1.10),
-        _leg("C", 670.0, -1, 0.65),
-        _leg("C", 672.0, 1, 0.55),
-    ],
-    realized_pnl=0.0,
-)
+class Order(BaseModel):
+    order_id: str
+    client_order_id: str
+    strategy_id: str
+    state: OrderState
+    qty: int | None
+    filled_qty: int
+    limit_price: float | None
+    price_type: Literal["CREDIT", "DEBIT"] | None
+    avg_price: float | None
+    reason: str | None
+    created_ts: int
+    updated_ts: int
 
 
 @app.get("/health")
 def health() -> dict[str, str]:
-    return {"status": "ok"}
+    try:
+        with connect() as conn:
+            conn.execute("SELECT 1")
+        db = "ok"
+    except psycopg.OperationalError:
+        db = "unavailable"
+    return {"status": "ok", "db": db}
 
 
 @app.get("/positions", response_model=PositionMessage)
-def positions() -> PositionMessage:
-    return FAKE_POSITIONS
+def positions(
+    strategy_id: str = "condor",
+    conn: psycopg.Connection = Depends(get_conn),
+) -> PositionMessage:
+    rows = conn.execute(
+        """
+        SELECT underlying, to_char(expiry, 'YYYY-MM-DD') AS expiry, "right", strike,
+               qty, avg_price, updated_ts
+        FROM positions
+        WHERE strategy_id = %s
+        ORDER BY underlying, expiry NULLS FIRST, "right", strike
+        """,
+        (strategy_id,),
+    ).fetchall()
+    pnl = conn.execute(
+        "SELECT realized_pnl, updated_ts FROM strategy_pnl WHERE strategy_id = %s",
+        (strategy_id,),
+    ).fetchone()
+
+    return PositionMessage(
+        ts=pnl["updated_ts"] if pnl else 0,
+        strategy_id=strategy_id,
+        positions=[
+            Position(
+                instrument=Instrument(
+                    underlying=r["underlying"],
+                    expiry=r["expiry"],
+                    right=r["right"],
+                    strike=int_to_price(r["strike"]),
+                ),
+                qty=r["qty"],
+                avg_price=int_to_price(r["avg_price"]),
+            )
+            for r in rows
+        ],
+        realized_pnl=int_to_price(pnl["realized_pnl"]) if pnl else 0.0,
+    )
+
+
+@app.get("/orders", response_model=list[Order])
+def orders(
+    strategy_id: str | None = None,
+    state: OrderState | None = None,
+    limit: int = Query(100, ge=1, le=1000),
+    conn: psycopg.Connection = Depends(get_conn),
+) -> list[Order]:
+    rows = conn.execute(
+        """
+        SELECT order_id, client_order_id, strategy_id, state, qty, filled_qty,
+               limit_price, price_type, avg_price, reason, created_ts, updated_ts
+        FROM orders
+        WHERE (%(strategy_id)s::text IS NULL OR strategy_id = %(strategy_id)s)
+          AND (%(state)s::text IS NULL OR state = %(state)s)
+        ORDER BY updated_ts DESC, order_id
+        LIMIT %(limit)s
+        """,
+        {"strategy_id": strategy_id, "state": state, "limit": limit},
+    ).fetchall()
+    return [
+        Order(**{**r, "limit_price": int_to_price(r["limit_price"]), "avg_price": int_to_price(r["avg_price"])})
+        for r in rows
+    ]
