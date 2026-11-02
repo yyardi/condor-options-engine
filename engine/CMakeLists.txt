@@ -18,7 +18,11 @@ set(CONDOR_WARNINGS -Wall -Wextra -Wpedantic -Werror)
 
 add_library(engine_core
   src/version.cpp
+  src/money.cpp
 )
+
+
+
 target_include_directories(engine_core PUBLIC include)
 target_compile_options(engine_core PRIVATE ${CONDOR_WARNINGS})
 
@@ -30,6 +34,7 @@ target_compile_options(engine PRIVATE ${CONDOR_WARNINGS})
 enable_testing()
 add_executable(engine_tests
   tests/version_test.cpp
+  tests/money_test.cpp
 )
 target_link_libraries(engine_tests PRIVATE engine_core GTest::gtest_main)
 target_compile_options(engine_tests PRIVATE ${CONDOR_WARNINGS})
