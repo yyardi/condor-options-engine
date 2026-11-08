@@ -1,0 +1,23 @@
+# Postgres for the dashboard. docs/schema.sql is applied automatically the
+# first time the volume is created. To re-apply after a schema change:
+#   docker compose down -v && docker compose up -d
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: condor
+      POSTGRES_PASSWORD: condor
+      POSTGRES_DB: condor
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ../docs/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U condor -d condor"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+volumes:
+  pgdata:
