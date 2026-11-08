@@ -81,3 +81,24 @@ Run the tests from the repo root:
 ```
 python -m pytest strategy
 ```
+
+## Replay file format (agreed with Yash 2026-11-08; Sumanth confirms when MockGateway parses it)
+
+`scripts/chain_to_replay.py RAW.csv OUT.jsonl` turns a raw pull into one JSON object per line, one per `(quote_date, expiry)`, shaped like the `CHAIN` topic payload in `docs/interface.md`:
+
+```json
+{"v": 1, "ts": 1760385600000000000, "underlying": "SPY", "expiry": "2025-11-21",
+ "spot": 661.42, "dte": 39, "iv_rank": 0.31,
+ "options": [{"strike": 640.0, "right": "C", "bid": 23.83, "ask": 23.96,
+              "iv": 0.1812, "delta": 0.7341, "gamma": 0.0112, "vega": 0.9173, "theta": -0.2201}, ...]}
+```
+
+- `ts` is 16:00 ET on the quote date, in nanoseconds, per interface.md.
+- `spot` is backed out of put-call parity (`S = K + C - P` at the strike where call and put mids are closest), because the free tier doesn't return the underlying. Checked against SPY's actual close for Oct 2025: within about $1.
+- `iv`, `delta`, `gamma`, `vega`, `theta` come from `analytics/black_scholes.py` with a flat 4% rate.
+  **Units:** `iv` is a decimal (0.18 = 18%), `delta` and `gamma` are raw, `vega` is dollars per 1 vol point (`black_scholes.vega / 100`), `theta` is dollars per calendar day (`black_scholes.theta / 365`).
+  Contracts whose mid is outside no-arbitrage bounds get `null` for all five instead of crashing, so every parser must accept `null` there.
+- `iv_rank` is today's ~30-dte ATM IV ranked within the loaded history. With a one-week file it's close to meaningless; it needs a year of daily pulls to be real.
+- `dte` is extra (not in interface.md) so the strategy doesn't have to recompute it.
+
+The engine's `MockGateway` would read this file and emit one `CHAIN` event per line in `ts` order. Format is JSON lines, decided 2026-11-08: the engine needs a JSON parser for ZeroMQ anyway, so one parser covers both.
