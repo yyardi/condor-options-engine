@@ -3,6 +3,11 @@
 One CHAIN event per (quote_date, expiry), shaped like the CHAIN topic in
 docs/interface.md, with iv and Greeks filled in from analytics/black_scholes.
 
+Units (agreed 2026-11-08): iv is a decimal (0.18 = 18%), delta and gamma are
+raw, vega is dollars per 1 vol point (black_scholes vega / 100), theta is
+dollars per calendar day (black_scholes theta / 365). All five are null when
+the mid is outside no-arbitrage bounds, so parsers must accept null.
+
 ThetaData's free tier doesn't give us the underlying price, so spot is backed
 out of put-call parity at the strike where the call and put are closest in
 price:  S = K + C - P  (ignoring the small e^{-rT} discount on K).
@@ -54,8 +59,8 @@ def add_greeks(exp_chain, spot):
                 rec["iv"] = round(iv, 6)
                 rec["delta"] = round(delta(spot, row["strike"], T, RATE, iv, kind), 6)
                 rec["gamma"] = round(gamma(spot, row["strike"], T, RATE, iv), 6)
-                rec["vega"] = round(vega(spot, row["strike"], T, RATE, iv), 6)
-                rec["theta"] = round(theta(spot, row["strike"], T, RATE, iv, kind), 6)
+                rec["vega"] = round(vega(spot, row["strike"], T, RATE, iv) / 100.0, 6)  # per 1 vol point
+                rec["theta"] = round(theta(spot, row["strike"], T, RATE, iv, kind) / 365.0, 6)  # per calendar day
             except ValueError:
                 pass  # mid outside no-arb bounds, leave Greeks empty
         out.append(rec)

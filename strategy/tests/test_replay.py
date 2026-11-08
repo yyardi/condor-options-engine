@@ -58,6 +58,10 @@ def test_greeks_make_sense(events):
         assert o["gamma"] >= 0
         assert o["vega"] >= 0
         assert o["theta"] <= 0
+        # Units: per vol point and per calendar day are small numbers for SPY.
+        # Per-unit-sigma vega (~80) or per-year theta (~-80) would fail these.
+        assert o["vega"] < 10
+        assert o["theta"] > -5
 
 
 def test_most_contracts_get_iv(events):
