@@ -12,7 +12,11 @@ FetchContent_Declare(
 )
 # For Windows: Prevent overriding the parent project's compiler/linker settings
 set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(googletest)
+FetchContent_Declare(
+  nlohmann_json
+  URL https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz
+)
+FetchContent_MakeAvailable(googletest nlohmann_json)
 
 set(CONDOR_WARNINGS -Wall -Wextra -Wpedantic -Werror)
 
@@ -20,9 +24,12 @@ add_library(engine_core
   src/version.cpp
   src/money.cpp
   src/enums.cpp
+  src/mock_gateway.cpp
 )
 
-
+# json stays an implementation detail: it is used only inside .cpp files,
+# never in public headers
+target_link_libraries(engine_core PRIVATE nlohmann_json::nlohmann_json)
 
 target_include_directories(engine_core PUBLIC include)
 target_compile_options(engine_core PRIVATE ${CONDOR_WARNINGS})
@@ -38,9 +45,12 @@ add_executable(engine_tests
   tests/money_test.cpp
   tests/enums_test.cpp
   tests/types_test.cpp
+  tests/mock_gateway_test.cpp
 )
 target_link_libraries(engine_tests PRIVATE engine_core GTest::gtest_main)
 target_compile_options(engine_tests PRIVATE ${CONDOR_WARNINGS})
+target_compile_definitions(engine_tests PRIVATE
+  CONDOR_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
 
 include(GoogleTest)
 gtest_discover_tests(engine_tests)

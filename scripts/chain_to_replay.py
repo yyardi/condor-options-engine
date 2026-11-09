@@ -7,6 +7,9 @@ Usage:
 import os
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import sys
+
 from strategy.loader import load_chain
 from strategy.replay import build_events, write_jsonl
 
