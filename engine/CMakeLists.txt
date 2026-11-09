@@ -37,6 +37,7 @@ add_executable(engine_tests
   tests/version_test.cpp
   tests/money_test.cpp
   tests/enums_test.cpp
+  tests/types_test.cpp
 )
 target_link_libraries(engine_tests PRIVATE engine_core GTest::gtest_main)
 target_compile_options(engine_tests PRIVATE ${CONDOR_WARNINGS})
