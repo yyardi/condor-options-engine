@@ -12,9 +12,9 @@ ThetaData's free tier doesn't give us the underlying price, so spot is backed
 out of put-call parity at the strike where the call and put are closest in
 price:  S = K + C - P  (ignoring the small e^{-rT} discount on K).
 
-iv_rank is the position of today's 30-dte ATM IV inside the range of that IV
-over the days we have loaded. With a one-week file it's meaningless; it needs
-about a year of history to be useful.
+iv_rank is the position of today's ~30-dte ATM IV inside the range of that IV
+over the trailing year (up to 252 prior trading days). Only days before today
+are used, so there is no lookahead. With less than 20 prior days it's left null.
 """
 
 import json
@@ -26,6 +26,8 @@ from analytics.black_scholes import implied_vol, delta, gamma, vega, theta
 
 
 RATE = 0.04  # flat risk-free rate for now
+IV_RANK_LOOKBACK = 252
+IV_RANK_MIN_DAYS = 20
 
 
 def spot_from_parity(exp_chain):
@@ -95,19 +97,24 @@ def build_events(chain):
             "options": options,
         })
 
-    # iv_rank: today's ~30-dte ATM IV vs the range of that IV across all days loaded
+    # iv_rank: today's ~30-dte ATM IV vs the trailing year of that IV (prior days only)
     daily = {}
     for ev in events:
         if 20 <= ev["dte"] <= 45:
             iv = atm_iv(ev["options"], ev["spot"])
             if iv is not None:
                 daily.setdefault(ev["ts"], []).append(iv)
-    series = {ts: sum(v) / len(v) for ts, v in daily.items()}
-    if len(series) >= 2:
-        lo, hi = min(series.values()), max(series.values())
-        for ev in events:
-            if ev["ts"] in series and hi > lo:
-                ev["iv_rank"] = round((series[ev["ts"]] - lo) / (hi - lo), 4)
+    days = sorted(daily)
+    series = [sum(daily[d]) / len(daily[d]) for d in days]
+    rank_by_day = {}
+    for i, d in enumerate(days):
+        window = series[max(0, i - IV_RANK_LOOKBACK):i]
+        if len(window) >= IV_RANK_MIN_DAYS:
+            lo, hi = min(window), max(window)
+            if hi > lo:
+                rank_by_day[d] = round((series[i] - lo) / (hi - lo), 4)
+    for ev in events:
+        ev["iv_rank"] = rank_by_day.get(ev["ts"])
 
     return events
 
@@ -116,3 +123,14 @@ def write_jsonl(events, path):
     with open(path, "w") as f:
         for ev in events:
             f.write(json.dumps(ev) + "\n")
+
+
+def read_jsonl(path):
+    """Read CHAIN events back from a JSON-lines file, in file order."""
+    events = []
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                events.append(json.loads(line))
+    return events

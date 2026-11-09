@@ -102,3 +102,13 @@ python -m pytest strategy
 - `dte` is extra (not in interface.md) so the strategy doesn't have to recompute it.
 
 The engine's `MockGateway` would read this file and emit one `CHAIN` event per line in `ts` order. Format is JSON lines, decided 2026-11-08: the engine needs a JSON parser for ZeroMQ anyway, so one parser covers both.
+
+## Year-long replay fixture
+
+`scripts/build_fixture.py 2025` pulls SPY week by week (cached under `data/raw/`), keeps monthly expirations 20 to 60 days out with strikes within 10% of spot, and writes `fixtures/SPY_2025.jsonl`. That filter is what keeps the file a few MB instead of hundreds; the strategy only ever looks at ~30-45 dte monthlies near the money.
+
+`iv_rank` in that file is computed against the trailing 252 trading days only (never future days), and is `null` until there are 20 prior days of history, so the first month of any fixture has no rank and the strategy won't enter.
+
+## Strategy client
+
+`strategy/client.py` is the iron condor logic with no networking. `on_chain(event)` returns a list of `CREATE_ORDER` dicts (usually empty), `on_execution(msg)` updates position state. Entry: iv_rank >= 0.5, 25 to 45 dte, short strikes at ~16 delta, $2 wings. Exit: buy back at 50% of credit (profit target) or 2x credit (stop). Tests run from either the repo root or inside `strategy/` (`python -m pytest`); the year-long replay test skips until `fixtures/SPY_2025.jsonl` exists.
