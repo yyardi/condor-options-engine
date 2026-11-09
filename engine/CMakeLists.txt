@@ -45,6 +45,7 @@ add_executable(engine_tests
   tests/money_test.cpp
   tests/enums_test.cpp
   tests/types_test.cpp
+  tests/events_test.cpp
   tests/mock_gateway_test.cpp
 )
 target_link_libraries(engine_tests PRIVATE engine_core GTest::gtest_main)

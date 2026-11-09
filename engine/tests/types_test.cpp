@@ -37,10 +37,10 @@ TEST(Order, CondorFromSpecHasFourLegsAndStartsNew) {
         .limit_price     = Money::parse("0.40").value(),
         .price_type      = PriceType::CREDIT,
         .legs            = {
-            Leg{spy_option(Right::PUT,  "630"), Side::SELL, 1},
-            Leg{spy_option(Right::PUT,  "628"), Side::BUY,  1},
-            Leg{spy_option(Right::CALL, "670"), Side::SELL, 1},
-            Leg{spy_option(Right::CALL, "672"), Side::BUY,  1},
+            OrderLeg{spy_option(Right::PUT,  "630"), Side::SELL, 1},
+            OrderLeg{spy_option(Right::PUT,  "628"), Side::BUY,  1},
+            OrderLeg{spy_option(Right::CALL, "670"), Side::SELL, 1},
+            OrderLeg{spy_option(Right::CALL, "672"), Side::BUY,  1},
         },
     };
     // order_id, state, filled_qty, avg_price were not given, so they take defaults.

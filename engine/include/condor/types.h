@@ -21,11 +21,11 @@ struct Instrument {
 
 };
 
-struct Leg {
+struct OrderLeg {
     Instrument instrument;
     Side side;
     int32_t ratio;
-    bool operator==(const Leg&) const = default;
+    bool operator==(const OrderLeg&) const = default;
 
 };
 
@@ -35,10 +35,10 @@ struct Order {
     std::string strategy_id;
     OrderType type;
     Tif tif;
-    int32_t qty;
+    int32_t qty = 0;
     Money limit_price;
     PriceType price_type;
-    std::vector<Leg> legs;
+    std::vector<OrderLeg> legs;
 
     // from EXECUTION (section 3.3), the engine fills these in over time
     std::string order_id;

@@ -5,21 +5,9 @@
 #include <string>
 #include <vector>
 
-#include "condor/enums.h"
-#include "condor/money.h"
+#include "condor/types.h"
 
 namespace condor {
-
-// interface.md section 1: an option is (underlying, expiry, right, strike);
-// a stock/ETF is just the underlying with the other three fields absent.
-struct Instrument {
-    std::string underlying;
-    std::optional<std::string> expiry;  // "YYYY-MM-DD"
-    std::optional<Right> right;
-    std::optional<Money> strike;
-
-    bool operator==(const Instrument&) const = default;
-};
 
 // Engine events from interface.md section 2. Timestamps are integer
 // nanoseconds since the Unix epoch, UTC.
@@ -28,10 +16,12 @@ struct TickEvent {
     Instrument instrument;
     Money bid;
     Money ask;
-    std::int64_t bid_size = 0;
-    std::int64_t ask_size = 0;
+    int32_t bid_size = 0;
+    int32_t ask_size = 0;
     Money last;
-    std::int64_t ts = 0;
+    Timestamp ts = 0;
+
+    bool operator==(const TickEvent&) const = default;
 };
 
 // One row of a CHAIN snapshot. The replay file sets all five analytics
@@ -39,7 +29,7 @@ struct TickEvent {
 // optional here (agreed 2026-11-08, see strategy/replay.py).
 struct OptionQuote {
     Money strike;
-    Right right = Right::CALL;
+    Right right;
     Money bid;
     Money ask;
     std::optional<double> iv;
@@ -47,67 +37,78 @@ struct OptionQuote {
     std::optional<double> gamma;
     std::optional<double> vega;
     std::optional<double> theta;
+
+    bool operator==(const OptionQuote&) const = default;
 };
 
 struct ChainEvent {
-    std::int64_t ts = 0;
+    Timestamp ts = 0;
     std::string underlying;
     std::string expiry;  // "YYYY-MM-DD"
     Money spot;
     int dte = 0;
     std::optional<double> iv_rank;  // null until ~a year of history is loaded
     std::vector<OptionQuote> options;
+
+    bool operator==(const ChainEvent&) const = default;
 };
 
 struct OrderAckEvent {
     std::string order_id;
     std::string broker_order_id;
-    std::int64_t ts = 0;
+    Timestamp ts = 0;
+
+    bool operator==(const OrderAckEvent&) const = default;
 };
 
 struct LegFill {
     Instrument instrument;
-    Side side = Side::BUY;
-    int qty = 0;
+    Side side;
+    int32_t qty = 0;
     Money price;
+
+    bool operator==(const LegFill&) const = default;
 };
 
 struct FillEvent {
     std::string order_id;
     std::vector<LegFill> legs;
-    std::int64_t ts = 0;
+    Timestamp ts = 0;
+
+    bool operator==(const FillEvent&) const = default;
 };
 
 struct OrderRejectEvent {
     std::string order_id;
     std::string reason;
-    std::int64_t ts = 0;
+    Timestamp ts = 0;
+
+    bool operator==(const OrderRejectEvent&) const = default;
 };
 
 struct CancelAckEvent {
     std::string order_id;
-    std::int64_t ts = 0;
+    Timestamp ts = 0;
+
+    bool operator==(const CancelAckEvent&) const = default;
 };
 
-struct OrderLeg {
-    Instrument instrument;
-    Side side = Side::BUY;
-    int ratio = 1;
+// interface.md section 2, TIMER row: fired by the engine clock.
+struct TimerEvent {
+    std::string name;   // "market_open", "market_close", "heartbeat", ...
+    Timestamp ts = 0;
+
+    bool operator==(const TimerEvent&) const = default;
 };
 
-// A whole multi-leg order (interface.md section 3.4). order_id is assigned
-// by the engine before the order reaches a gateway; client_order_id comes
-// from the strategy.
-struct Order {
-    std::string order_id;
-    std::string client_order_id;
-    std::string strategy_id;
-    OrderType type = OrderType::LIMIT;
-    Tif tif = Tif::DAY;
-    int qty = 0;
-    Money limit_price;
-    PriceType price_type = PriceType::CREDIT;
-    std::vector<OrderLeg> legs;
+// interface.md section 2, COMMAND row: one message off the PULL socket.
+// The command handler parses payload_json according to topic (section 3.4).
+struct CommandEvent {
+    std::string topic;          // "SUBSCRIBE", "CREATE_ORDER", "CANCEL", "KILL"
+    std::string payload_json;
+    Timestamp ts = 0;
+
+    bool operator==(const CommandEvent&) const = default;
 };
 
 }  // namespace condor
