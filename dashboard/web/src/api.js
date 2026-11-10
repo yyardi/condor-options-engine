@@ -1,10 +1,10 @@
 import { useEffect, useState } from "react";
 
 export const API_URL = import.meta.env.VITE_API_URL ?? "http://localhost:8000";
-const REFRESH_MS = 2000;
+export const REFRESH_MS = 2000;
 
-// Fetches `${API_URL}${path}` and re-fetches every 2s so new engine messages show up.
-export function usePolling(path) {
+// Fetches `${API_URL}${path}` and re-fetches on an interval so new engine messages show up.
+export function usePolling(path, intervalMs = REFRESH_MS) {
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
 
@@ -24,23 +24,49 @@ export function usePolling(path) {
       }
     }
     load();
-    const id = setInterval(load, REFRESH_MS);
+    const id = setInterval(load, intervalMs);
     return () => {
       cancelled = true;
       clearInterval(id);
     };
-  }, [path]);
+  }, [path, intervalMs]);
 
   return { data, error };
 }
 
+const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+
 export function money(value) {
   if (value === null || value === undefined) return "-";
-  return value.toLocaleString("en-US", { style: "currency", currency: "USD" });
+  return usd.format(value);
+}
+
+// Signed dollars for P&L: "+$40.00", "-$160.00".
+export function signedMoney(value) {
+  if (value === null || value === undefined) return "-";
+  if (value === 0) return usd.format(0);
+  return `${value > 0 ? "+" : "\u2212"}${usd.format(Math.abs(value))}`;
+}
+
+export function strike(value) {
+  if (value === null || value === undefined) return "-";
+  return value.toLocaleString("en-US", { minimumFractionDigits: 0, maximumFractionDigits: 2 });
 }
 
 // ts is nanoseconds since the epoch (interface.md section 1).
+export function tsToDate(ts) {
+  if (!ts) return null;
+  return new Date(Number(BigInt(ts) / 1000000n));
+}
+
 export function time(ts) {
-  if (!ts) return "-";
-  return new Date(Number(BigInt(ts) / 1000000n)).toLocaleString();
+  const d = tsToDate(ts);
+  if (!d) return "-";
+  return d.toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" });
+}
+
+export function shortDate(iso) {
+  if (!iso) return "-";
+  const [y, m, d] = iso.split("-").map(Number);
+  return new Date(y, m - 1, d).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
 }
