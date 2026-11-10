@@ -7,7 +7,7 @@ Web dashboard for watching the engine. Four pieces, all following `interface.md`
 | `docker-compose.yml` | Postgres 16 with [`docs/schema.sql`](../docs/schema.sql) applied on first start |
 | `api/subscriber.py` | ZeroMQ `SUB` on the engine's PUB socket (`tcp://127.0.0.1:5555`); writes `EXECUTION.*` and `POSITION.*` messages to Postgres |
 | `api/main.py` | FastAPI app serving `/health`, `/positions`, `/orders` from Postgres |
-| `web/` | Vite + React page with Positions and Orders tabs, refreshing every 2 seconds |
+| `web/` | Vite + React dashboard: Overview (summary, payoff chart), Positions and Orders pages, refreshing every 2 seconds |
 
 `api/fake_engine.py` publishes sample messages (one iron condor filled, one order risk-rejected) so the whole thing can be tried before the C++ engine publishes for real.
 
@@ -30,6 +30,13 @@ The schema is applied only when the volume is first created. After changing `doc
 docker compose down -v && docker compose up -d
 ```
 
+Port 5432 already taken on your machine? Pick another one with `POSTGRES_PORT`, and set the same value in every terminal you run the API, subscriber or tests from:
+
+```bash
+export POSTGRES_PORT=5433
+docker compose up -d
+```
+
 ## 2. API and subscriber
 
 ```bash
@@ -47,7 +54,8 @@ Check http://localhost:8000/health, http://localhost:8000/positions and http://l
 
 | Variable | Default |
 |----------|---------|
-| `DATABASE_URL` | `postgresql://condor:condor@localhost:5432/condor` |
+| `POSTGRES_PORT` | `5432` (used to build the default `DATABASE_URL`) |
+| `DATABASE_URL` | `postgresql://condor:condor@localhost:$POSTGRES_PORT/condor` |
 | `ENGINE_PUB_ADDR` | `tcp://127.0.0.1:5555` |
 
 ## 3. Web
@@ -62,13 +70,25 @@ Open http://localhost:5173. Set `VITE_API_URL` if the API is not on `http://loca
 
 ## Tests
 
-With Postgres running, from `dashboard/api`:
+**API** (with Postgres running), from `dashboard/api`:
 
 ```bash
 pytest
 ```
 
-The tests create a separate `condor_test` database, apply `docs/schema.sql`, and re-seed it before every test, so they never touch the real data. Set `TEST_DATABASE_URL` to use another server. If Postgres isn't reachable the database tests are skipped with a message.
+The tests create a separate `condor_test` database, apply `docs/schema.sql`, and re-seed it before every test, so they never touch the real data. They follow `POSTGRES_PORT`, or set `TEST_DATABASE_URL` to use another server. If Postgres isn't reachable the database tests are skipped with a message; with `REQUIRE_DB=1` (as in CI) they fail instead.
+
+**Web**, from `dashboard/web`:
+
+```bash
+npm test
+```
+
+Vitest + Testing Library, one test file per page plus the payoff math. The API is mocked, so no servers are needed.
+
+## CI
+
+`.github/workflows/ci.yml` runs on every pull request and every push to `main`: the engine (cmake + ctest), `strategy/`, `analytics/` and `data/` (pytest, from inside each folder), the dashboard API against a Postgres service container, and the dashboard web tests and build.
 
 ## Endpoints
 
