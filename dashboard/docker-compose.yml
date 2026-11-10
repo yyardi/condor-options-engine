@@ -1,6 +1,10 @@
 # Postgres for the dashboard. docs/schema.sql is applied automatically the
 # first time the volume is created. To re-apply after a schema change:
 #   docker compose down -v && docker compose up -d
+#
+# The host port defaults to 5432. If something else already uses it:
+#   POSTGRES_PORT=5433 docker compose up -d
+# and run the API, subscriber and tests with the same POSTGRES_PORT set.
 services:
   db:
     image: postgres:16
@@ -9,7 +13,7 @@ services:
       POSTGRES_PASSWORD: condor
       POSTGRES_DB: condor
     ports:
-      - "5432:5432"
+      - "${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ../docs/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
