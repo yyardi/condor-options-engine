@@ -1,31 +1,82 @@
 import { useState } from "react";
 import OrdersPage from "./OrdersPage.jsx";
+import OverviewPage from "./OverviewPage.jsx";
 import PositionsPage from "./PositionsPage.jsx";
+import { usePolling } from "./api.js";
+import { LogoMark, OrdersIcon, OverviewIcon, PositionsIcon } from "./components/Icons.jsx";
 
-const PAGES = { positions: "Positions", orders: "Orders" };
+const PAGES = [
+  { key: "overview", label: "Overview", icon: OverviewIcon },
+  { key: "positions", label: "Positions", icon: PositionsIcon },
+  { key: "orders", label: "Orders", icon: OrdersIcon },
+];
+
+function ConnectionStatus() {
+  const { data, error } = usePolling("/health", 5000);
+  let tone = "pending";
+  let text = "Connecting";
+  if (error) {
+    tone = "down";
+    text = "API offline";
+  } else if (data) {
+    tone = data.db === "ok" ? "up" : "warn";
+    text = data.db === "ok" ? "Live" : "Database offline";
+  }
+  return (
+    <span className={`status status-${tone}`} role="status">
+      <span className="dot" />
+      {text}
+    </span>
+  );
+}
 
 export default function App() {
-  const [page, setPage] = useState("positions");
+  const [page, setPage] = useState("overview");
   const [strategyInput, setStrategyInput] = useState("condor");
   const strategyId = strategyInput.trim() || "condor";
+  const current = PAGES.find((p) => p.key === page);
 
   return (
-    <main>
-      <header>
-        <h1>Condor Dashboard</h1>
-        <label>
-          Strategy{" "}
-          <input value={strategyInput} onChange={(e) => setStrategyInput(e.target.value)} />
-        </label>
-      </header>
-      <nav>
-        {Object.entries(PAGES).map(([key, label]) => (
-          <button key={key} className={page === key ? "active" : ""} onClick={() => setPage(key)}>
-            {label}
-          </button>
-        ))}
-      </nav>
-      {page === "positions" ? <PositionsPage strategyId={strategyId} /> : <OrdersPage strategyId={strategyId} />}
-    </main>
+    <div className="shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <LogoMark />
+          <span>Condor</span>
+        </div>
+        <div className="nav-label">Menu</div>
+        <nav>
+          {PAGES.map(({ key, label, icon: Icon }) => (
+            <button
+              key={key}
+              className={`nav-item ${page === key ? "active" : ""}`}
+              aria-current={page === key ? "page" : undefined}
+              onClick={() => setPage(key)}
+            >
+              <Icon />
+              {label}
+            </button>
+          ))}
+        </nav>
+        <div className="sidebar-foot">
+          <ConnectionStatus />
+          <span className="muted small">CS222 · Team 3</span>
+        </div>
+      </aside>
+
+      <div className="main">
+        <header className="topbar">
+          <h1>{current.label}</h1>
+          <label className="strategy">
+            <span>Strategy</span>
+            <input value={strategyInput} onChange={(e) => setStrategyInput(e.target.value)} spellCheck="false" />
+          </label>
+        </header>
+        <main className="content">
+          {page === "overview" && <OverviewPage strategyId={strategyId} onOpenOrders={() => setPage("orders")} />}
+          {page === "positions" && <PositionsPage strategyId={strategyId} />}
+          {page === "orders" && <OrdersPage strategyId={strategyId} />}
+        </main>
+      </div>
+    </div>
   );
 }
