@@ -6,7 +6,7 @@ subscribes to the EXECUTION.* and POSITION.* topics (section 3.3).
 Run from dashboard/api:
     python subscriber.py
 Environment:
-    DATABASE_URL       default postgresql://condor:condor@localhost:5432/condor
+    DATABASE_URL       default postgresql://condor:condor@localhost:$POSTGRES_PORT/condor
     ENGINE_PUB_ADDR    default tcp://127.0.0.1:5555
 """
 
