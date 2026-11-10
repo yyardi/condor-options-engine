@@ -6,14 +6,16 @@ from decimal import Decimal
 import psycopg
 from psycopg.rows import dict_row
 
-DEFAULT_DATABASE_URL = "postgresql://condor:condor@localhost:5432/condor"
+DEFAULT_PORT = "5432"
 
 # Prices are stored as int64 in units of $0.0001 (interface.md section 1).
 PRICE_SCALE = 10_000
 
 
 def database_url() -> str:
-    return os.environ.get("DATABASE_URL", DEFAULT_DATABASE_URL)
+    """DATABASE_URL if set, else the docker-compose database on POSTGRES_PORT (default 5432)."""
+    port = os.environ.get("POSTGRES_PORT", DEFAULT_PORT)
+    return os.environ.get("DATABASE_URL", f"postgresql://condor:condor@localhost:{port}/condor")
 
 
 def connect(url: str | None = None) -> psycopg.Connection:
