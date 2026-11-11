@@ -24,7 +24,7 @@ struct Instrument {
 struct OrderLeg {
     Instrument instrument;
     Side side;
-    int32_t ratio;
+    int32_t ratio = 1;
     bool operator==(const OrderLeg&) const = default;
 
 };
