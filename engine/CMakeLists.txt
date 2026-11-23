@@ -28,6 +28,8 @@ add_library(engine_core
   src/state_machine.cpp
   src/risk.cpp
   src/order_book.cpp
+  src/positions.cpp
+  src/engine.cpp
 )
 
 # json stays an implementation detail: it is used only inside .cpp files,
@@ -52,6 +54,8 @@ add_executable(engine_tests
   tests/state_machine_test.cpp
   tests/risk_test.cpp
   tests/order_book_test.cpp
+  tests/positions_test.cpp
+  tests/engine_test.cpp
   tests/mock_gateway_test.cpp
 )
 target_link_libraries(engine_tests PRIVATE engine_core GTest::gtest_main)
