@@ -63,10 +63,17 @@ def main():
     parser.add_argument("--no-delta-exit", action="store_true",
                         help="disable the delta-breach exit (the rule set before 2026-11-24)")
     parser.add_argument("--max-short-delta", type=float, default=0.30)
+    parser.add_argument("--wing-width", type=float, default=2.0)
+    parser.add_argument("--falling-rank", action="store_true",
+                        help="only enter once iv_rank has dropped from the previous day")
+    parser.add_argument("--max-positions", type=int, default=1)
+    parser.add_argument("--time-exit-dte", type=int, default=None)
     parser.add_argument("--label", default=None)
     args = parser.parse_args()
 
-    params = {"min_iv_rank": args.min_iv_rank, "max_short_delta": args.max_short_delta}
+    params = {"min_iv_rank": args.min_iv_rank, "max_short_delta": args.max_short_delta,
+              "wing_width": args.wing_width, "enter_on_falling_rank": args.falling_rank,
+              "max_positions": args.max_positions, "time_exit_dte": args.time_exit_dte}
     if args.no_delta_exit:
         params["max_short_delta"] = 1.0  # never fires
     events = read_jsonl(args.fixture)
@@ -84,12 +91,14 @@ def main():
     report = {
         "fixture": os.path.basename(args.fixture),
         "params": {"min_iv_rank": args.min_iv_rank, "delta_exit": not args.no_delta_exit,
-                   "max_short_delta": params["max_short_delta"]},
+                   "max_short_delta": params["max_short_delta"], "wing_width": args.wing_width,
+                   "falling_rank": args.falling_rank, "max_positions": args.max_positions,
+                   "time_exit_dte": args.time_exit_dte},
         "chains": len(events),
         "chains_with_iv_rank": sum(1 for e in events if e["iv_rank"] is not None),
         "summary": summary,
         "trades": trades,
-        "still_open": s.position is not None,
+        "still_open": len(s.positions),
     }
 
     name = os.path.splitext(os.path.basename(args.fixture))[0]
@@ -100,7 +109,7 @@ def main():
     with open(out, "w") as f:
         json.dump(report, f, indent=2)
 
-    print(f"{report['fixture']}  min_iv_rank={args.min_iv_rank}  max_short_delta={params['max_short_delta']}")
+    print(f"{report['fixture']}  min_iv_rank={args.min_iv_rank}  max_short_delta={params['max_short_delta']}  wing={args.wing_width}  falling_rank={args.falling_rank}  max_pos={args.max_positions}  time_exit={args.time_exit_dte}")
     print(f"{'opened':12}{'closed':12}{'expiry':12}{'credit':>7}{'debit':>7}{'pnl':>8}  reason")
     for t in trades:
         print(f"{t['opened']:12}{t['closed']:12}{t['expiry']:12}{t['credit']:7.2f}{t['debit']:7.2f}{t['pnl']:8.0f}  {t['reason']}")

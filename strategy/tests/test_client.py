@@ -52,6 +52,20 @@ def test_no_entry_when_iv_rank_missing():
     assert s.on_chain(make_chain(iv_rank=None)) == []
 
 
+def test_falling_rank_filter():
+    s = CondorStrategy(enter_on_falling_rank=True)
+    assert s.on_chain(make_chain(ts=1, iv_rank=0.6)) == []   # no previous day yet
+    assert s.on_chain(make_chain(ts=2, iv_rank=0.8)) == []   # rising
+    assert len(s.on_chain(make_chain(ts=3, iv_rank=0.7))) == 1  # fell from 0.8
+
+
+def test_wing_width_is_configurable():
+    s = CondorStrategy(wing_width=5.0)
+    o = s.on_chain(make_chain(spot=600.0))[0]
+    sp, lp, sc, lc = [l["instrument"]["strike"] for l in o["legs"]]
+    assert sp - lp == 5.0 and lc - sc == 5.0
+
+
 def test_no_entry_outside_dte_window():
     s = CondorStrategy()
     assert s.on_chain(make_chain(dte=10)) == []
@@ -105,7 +119,7 @@ def test_rejected_order_clears_pending():
     o = s.on_chain(make_chain())[0]
     s.on_execution({"client_order_id": o["client_order_id"], "state": "RISK_REJECTED",
                     "reason": "MAX_LOSS", "ts": 2})
-    assert s.pending is None and s.position is None
+    assert not s.pending and s.position is None
     assert len(s.on_chain(make_chain(ts=3))) == 1
 
 
@@ -113,7 +127,7 @@ def test_fill_opens_position():
     s = CondorStrategy()
     o = s.on_chain(make_chain())[0]
     s.on_execution(fill(o))
-    assert s.pending is None
+    assert not s.pending
     assert s.position["credit"] == o["limit_price"]
     assert s.position["short_put"] == 583.0
     assert s.on_chain(make_chain(ts=3)) == []  # already in, no new entry
@@ -212,6 +226,44 @@ def test_delta_breach_exit():
     assert s.closed[0]["reason"] == "delta_breach"
 
 
+def test_time_exit():
+    s = CondorStrategy(time_exit_dte=21)
+    o = s.on_chain(make_chain(dte=35))[0]
+    s.on_execution(fill(o))
+    assert s.on_chain(make_chain(ts=3, dte=22)) == []
+    out = s.on_chain(make_chain(ts=4, dte=21))
+    assert len(out) == 1
+    s.on_execution(fill(out[0], ts=5))
+    assert s.closed[0]["reason"] == "time_exit"
+
+
+def test_multiple_positions_one_per_expiry():
+    s = CondorStrategy(max_positions=3)
+    o1 = s.on_chain(make_chain(ts=1, expiry="2025-12-19"))[0]
+    s.on_execution(fill(o1))
+    assert s.on_chain(make_chain(ts=2, expiry="2025-12-19")) == []  # already in this expiry
+    o2 = s.on_chain(make_chain(ts=2, expiry="2026-01-16"))[0]
+    s.on_execution(fill(o2))
+    assert len(s.positions) == 2
+    # close only the December one
+    ch = make_chain(ts=3, expiry="2025-12-19")
+    for o in ch["options"]:
+        o["bid"] *= 0.4
+        o["ask"] *= 0.4
+    out = s.on_chain(ch)
+    assert len(out) == 1
+    s.on_execution(fill(out[0], ts=4))
+    assert list(s.positions) == ["2026-01-16"]
+    assert s.closed[0]["expiry"] == "2025-12-19"
+
+
+def test_max_positions_respected():
+    s = CondorStrategy(max_positions=1)
+    o1 = s.on_chain(make_chain(ts=1, expiry="2025-12-19"))[0]
+    s.on_execution(fill(o1))
+    assert s.on_chain(make_chain(ts=2, expiry="2026-01-16")) == []
+
+
 def test_exit_ignores_other_expiry():
     s = opened_strategy()
     ch = make_chain(ts=3, expiry="2026-01-16")
@@ -243,4 +295,4 @@ def test_year_replay_trades_and_stays_defined_risk():
     assert len(s.closed) >= 1
     assert s.position is None, "every position should be closed by end of year"
     for t in s.closed:
-        assert t["reason"] in ("profit_target", "stop_loss", "delta_breach", "expiry")
+        assert t["reason"] in ("profit_target", "stop_loss", "delta_breach", "time_exit", "expiry")

@@ -1,17 +1,24 @@
 """Iron condor strategy, written against the messages in interface.md.
 
 This is the decision logic only. It takes CHAIN and EXECUTION messages in and
-hands CREATE_ORDER messages back. Wiring it to ZeroMQ is a separate step, so
-the same code runs against a replay file in tests and against the engine live.
+hands CREATE_ORDER messages back. Wiring it to ZeroMQ is in runner.py, so the
+same code runs against a replay file in tests and against the engine live.
 
 Rules:
-  entry  - no open or pending position, iv_rank >= min_iv_rank, 25 <= dte <= 45
-           short put at ~16 delta, short call at ~16 delta, wings $2 further out
+  entry  - iv_rank >= min_iv_rank (and falling from yesterday, if enabled),
+           min_dte <= dte <= max_dte, no position or pending order on that
+           expiry already, fewer than max_positions open
+           short put at ~short_delta, short call at ~short_delta, wings
+           wing_width further out
   exit   - cost to close <= 50% of the credit received (profit target)
            cost to close >= 2x the credit received (stop)
            either short strike's |delta| >= max_short_delta (the market is
            heading for the strike; close before the stop gets gapped through)
+           dte <= time_exit_dte, if set (don't sit through the gamma weeks)
            dte <= close_dte, whatever the price (don't ride into expiration)
+
+Positions are tracked per expiry. With max_positions=1 (the default) this
+behaves exactly like the single-position version.
 """
 
 
@@ -19,7 +26,9 @@ class CondorStrategy:
 
     def __init__(self, strategy_id="condor", underlying="SPY",
                  min_iv_rank=0.5, short_delta=0.16, wing_width=2.0,
-                 min_dte=25, max_dte=45, close_dte=1, max_short_delta=0.30, qty=1):
+                 min_dte=25, max_dte=45, close_dte=1, max_short_delta=0.30,
+                 enter_on_falling_rank=False, max_positions=1, time_exit_dte=None,
+                 qty=1):
         self.strategy_id = strategy_id
         self.underlying = underlying
         self.min_iv_rank = min_iv_rank
@@ -29,14 +38,26 @@ class CondorStrategy:
         self.max_dte = max_dte
         self.close_dte = close_dte
         self.max_short_delta = max_short_delta
+        self.enter_on_falling_rank = enter_on_falling_rank
+        self.max_positions = max_positions
+        self.time_exit_dte = time_exit_dte
         self.qty = qty
 
-        self.position = None       # dict once an entry is FILLED
-        self.pending = None        # client_order_id of an order we're waiting on
-        self.pending_kind = None   # "open" or "close"
-        self.pending_order = None  # the CREATE_ORDER we sent, kept until it fills
+        self.positions = {}        # expiry -> position dict, once an entry is FILLED
+        self.pending = {}          # client_order_id -> {"kind": "open"/"close", "order": ..., "expiry": ..., "reason": ...}
         self.closed = []           # finished trades, for the backtester
         self._order_count = 0
+        self._rank_today = None    # (ts, iv_rank) of the current day
+        self._rank_prev = None     # (ts, iv_rank) of the previous day seen
+
+    # ---- compatibility with the single-position interface -------------------
+
+    @property
+    def position(self):
+        """The one open position, or None. Only meaningful with max_positions=1."""
+        if not self.positions:
+            return None
+        return next(iter(self.positions.values()))
 
     # ---- helpers -----------------------------------------------------------
 
@@ -78,6 +99,21 @@ class CondorStrategy:
             "legs": legs,
         }
 
+    def _pending_for(self, expiry):
+        return any(p["expiry"] == expiry for p in self.pending.values())
+
+    def _note_rank(self, chain):
+        """Remember today's and yesterday's iv_rank (all chains on a day share one)."""
+        if chain["iv_rank"] is None:
+            return
+        if self._rank_today is None or chain["ts"] != self._rank_today[0]:
+            self._rank_prev = self._rank_today
+            self._rank_today = (chain["ts"], chain["iv_rank"])
+
+    def _rank_is_falling(self):
+        return (self._rank_prev is not None and self._rank_today is not None
+                and self._rank_today[1] < self._rank_prev[1])
+
     # ---- entry -------------------------------------------------------------
 
     def pick_strikes(self, chain):
@@ -98,7 +134,11 @@ class CondorStrategy:
         return sp, lp, sc, lc
 
     def _try_enter(self, chain):
+        if len(self.positions) + sum(1 for p in self.pending.values() if p["kind"] == "open") >= self.max_positions:
+            return None
         if chain["iv_rank"] is None or chain["iv_rank"] < self.min_iv_rank:
+            return None
+        if self.enter_on_falling_rank and not self._rank_is_falling():
             return None
         if not (self.min_dte <= chain["dte"] <= self.max_dte):
             return None
@@ -117,9 +157,7 @@ class CondorStrategy:
             self._leg(exp, "C", lc["strike"], "BUY"),
         ]
         order = self._order(chain["ts"], legs, credit, "CREDIT")
-        self.pending = order["client_order_id"]
-        self.pending_kind = "open"
-        self.pending_order = order
+        self.pending[order["client_order_id"]] = {"kind": "open", "order": order, "expiry": exp, "reason": None}
         return order
 
     # ---- exit --------------------------------------------------------------
@@ -134,9 +172,11 @@ class CondorStrategy:
         otm = strike < spot if right == "P" else strike > spot
         return 0.0 if otm else None
 
-    def cost_to_close(self, chain):
-        """What it costs (debit, per share) to buy back the open condor at mids."""
-        pos = self.position
+    def cost_to_close(self, chain, pos=None):
+        """What it costs (debit, per share) to buy back a condor at mids."""
+        pos = pos or self.positions.get(chain["expiry"])
+        if pos is None:
+            return None
         spot = chain["spot"]
         puts = {o["strike"]: o for o in chain["options"] if o["right"] == "P"}
         calls = {o["strike"]: o for o in chain["options"] if o["right"] == "C"}
@@ -151,8 +191,7 @@ class CondorStrategy:
         sp, lp, sc, lc = legs
         return sp + sc - lp - lc
 
-    def _short_delta_breached(self, chain):
-        pos = self.position
+    def _short_delta_breached(self, chain, pos):
         for o in chain["options"]:
             if o["delta"] is None:
                 continue
@@ -162,19 +201,18 @@ class CondorStrategy:
                     return True
         return False
 
-    def _try_exit(self, chain):
-        pos = self.position
-        if chain["expiry"] != pos["expiry"]:
-            return None
-        cost = self.cost_to_close(chain)
+    def _try_exit(self, chain, pos):
+        cost = self.cost_to_close(chain, pos)
         if cost is None:
             return None
         if cost <= 0.5 * pos["credit"]:
             reason = "profit_target"
         elif cost >= 2.0 * pos["credit"]:
             reason = "stop_loss"
-        elif self._short_delta_breached(chain):
+        elif self._short_delta_breached(chain, pos):
             reason = "delta_breach"
+        elif self.time_exit_dte is not None and chain["dte"] <= self.time_exit_dte:
+            reason = "time_exit"
         elif chain["dte"] <= self.close_dte:
             reason = "expiry"
         else:
@@ -187,10 +225,7 @@ class CondorStrategy:
             self._leg(exp, "C", pos["long_call"], "SELL"),
         ]
         order = self._order(chain["ts"], legs, max(cost, 0.01), "DEBIT")
-        self.pending = order["client_order_id"]
-        self.pending_kind = "close"
-        self.pending_order = order
-        self._exit_reason = reason
+        self.pending[order["client_order_id"]] = {"kind": "close", "order": order, "expiry": exp, "reason": reason}
         return order
 
     # ---- message handlers --------------------------------------------------
@@ -199,26 +234,29 @@ class CondorStrategy:
         """Handle one CHAIN message. Returns a list of commands to send (0 or 1)."""
         if chain["underlying"] != self.underlying:
             return []
-        if self.pending is not None:
+        self._note_rank(chain)
+        exp = chain["expiry"]
+        if self._pending_for(exp):
             return []
-        if self.position is None:
-            order = self._try_enter(chain)
+        if exp in self.positions:
+            order = self._try_exit(chain, self.positions[exp])
         else:
-            order = self._try_exit(chain)
+            order = self._try_enter(chain)
         return [order] if order else []
 
     def on_execution(self, msg):
         """Handle one EXECUTION message for this strategy."""
-        if msg["client_order_id"] != self.pending:
+        p = self.pending.get(msg["client_order_id"])
+        if p is None:
             return
         state = msg["state"]
         if state in ("RISK_REJECTED", "REJECTED", "CANCELLED"):
-            self._clear_pending()
+            del self.pending[msg["client_order_id"]]
         elif state == "FILLED":
-            if self.pending_kind == "open":
-                o = self.pending_order
-                self.position = {
-                    "expiry": o["legs"][0]["instrument"]["expiry"],
+            o = p["order"]
+            if p["kind"] == "open":
+                self.positions[p["expiry"]] = {
+                    "expiry": p["expiry"],
                     "short_put": o["legs"][0]["instrument"]["strike"],
                     "long_put": o["legs"][1]["instrument"]["strike"],
                     "short_call": o["legs"][2]["instrument"]["strike"],
@@ -227,18 +265,13 @@ class CondorStrategy:
                     "opened_ts": msg["ts"],
                 }
             else:
+                pos = self.positions.pop(p["expiry"])
                 self.closed.append({
-                    **self.position,
+                    **pos,
                     "debit": msg["avg_price"],
-                    "pnl": (self.position["credit"] - msg["avg_price"]) * 100 * self.qty,
+                    "pnl": (pos["credit"] - msg["avg_price"]) * 100 * self.qty,
                     "closed_ts": msg["ts"],
-                    "reason": self._exit_reason,
+                    "reason": p["reason"],
                 })
-                self.position = None
-            self._clear_pending()
+            del self.pending[msg["client_order_id"]]
         # SENT / ACKED / PARTIAL: keep waiting
-
-    def _clear_pending(self):
-        self.pending = None
-        self.pending_kind = None
-        self.pending_order = None

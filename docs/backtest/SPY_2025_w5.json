@@ -1,0 +1,93 @@
+{
+  "fixture": "SPY_2025.jsonl",
+  "params": {
+    "min_iv_rank": 0.5,
+    "delta_exit": true,
+    "max_short_delta": 0.3,
+    "wing_width": 5.0,
+    "falling_rank": false
+  },
+  "chains": 475,
+  "chains_with_iv_rank": 391,
+  "summary": {
+    "trades": 5,
+    "wins": 0,
+    "win_rate": 0.0,
+    "total_pnl": -429.0,
+    "avg_win": null,
+    "avg_loss": -85.8,
+    "max_drawdown": -429.0,
+    "exits": {
+      "delta_breach": 4,
+      "stop_loss": 1
+    }
+  },
+  "trades": [
+    {
+      "opened": "2025-02-24",
+      "closed": "2025-03-04",
+      "expiry": "2025-03-21",
+      "short_put": 569.0,
+      "long_put": 564.0,
+      "short_call": 619.0,
+      "long_call": 624.0,
+      "credit": 1.19,
+      "debit": 1.41,
+      "pnl": -22.0,
+      "reason": "delta_breach"
+    },
+    {
+      "opened": "2025-04-01",
+      "closed": "2025-04-03",
+      "expiry": "2025-05-16",
+      "short_put": 522.0,
+      "long_put": 517.0,
+      "short_call": 594.0,
+      "long_call": 599.0,
+      "credit": 1.36,
+      "debit": 1.62,
+      "pnl": -26.0,
+      "reason": "delta_breach"
+    },
+    {
+      "opened": "2025-04-04",
+      "closed": "2025-04-09",
+      "expiry": "2025-05-16",
+      "short_put": 440.0,
+      "long_put": 435.0,
+      "short_call": 560.0,
+      "long_call": 565.0,
+      "credit": 1.39,
+      "debit": 2.19,
+      "pnl": -80.0,
+      "reason": "delta_breach"
+    },
+    {
+      "opened": "2025-04-10",
+      "closed": "2025-04-14",
+      "expiry": "2025-05-16",
+      "short_put": 464.0,
+      "long_put": 459.0,
+      "short_call": 572.0,
+      "long_call": 577.0,
+      "credit": 1.5,
+      "debit": 3.6,
+      "pnl": -210.0,
+      "reason": "stop_loss"
+    },
+    {
+      "opened": "2025-04-15",
+      "closed": "2025-05-02",
+      "expiry": "2025-05-16",
+      "short_put": 493.0,
+      "long_put": 488.0,
+      "short_call": 572.0,
+      "long_call": 577.0,
+      "credit": 1.35,
+      "debit": 2.26,
+      "pnl": -91.0,
+      "reason": "delta_breach"
+    }
+  ],
+  "still_open": false
+}

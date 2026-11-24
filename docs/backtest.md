@@ -32,15 +32,37 @@ The delta exit does what it was meant to: 2025's worst trade goes from −$129 t
 | 2025-04-10 | 2025-04-17 | 2025-05-16 | 0.63 | 0.27 | +36 | profit_target |
 | 2025-04-21 | 2025-04-23 | 2025-05-16 | 0.60 | 0.84 | −24 | delta_breach |
 
+## Trying to improve it (2026-11-24)
+
+Three changes that address the mechanism, not just the knobs, each behind a flag in `client.py` and `backtest_report.py`:
+
+- **Trade more often.** `--max-positions 4 --min-iv-rank 0.2 --falling-rank`: one condor per expiry, enter on any day IV rank is above 0.2 and lower than yesterday. More trades, and entries after the spike instead of into it.
+- **Time exit.** `--time-exit-dte 21`: close everything at 21 days, before gamma risk outweighs the credit left.
+- **Looser delta exit** once the time exit exists: `--max-short-delta 0.4`.
+
+| config | 2024 trades | 2024 win | 2024 P&L | 2025 trades | 2025 win | 2025 P&L |
+|---|---|---|---|---|---|---|
+| baseline (Yash's spec + delta 0.30) | 8 | 0% | −$128 | 5 | 20% | −$36 |
+| + time exit 21 | 8 | 25% | −$90 | 5 | 40% | −$21 |
+| trade more + falling rank | 12 | 33% | −$24 | 10 | 30% | −$30 |
+| trade more + falling rank + time exit | 12 | 42% | −$44 | 10 | 30% | −$37 |
+| all of the above + delta 0.40 | 12 | 50% | −$36 | 9 | 44% | −$67 |
+
+Wider wings were tried separately and were worse in every case ($5 wings: 2025 −$429; $10 wings: 2024 −$207). More credit per trade, but the loss when a strike gets run over scales with it.
+
+Every row is negative in both years. The changes raise win rate and shrink losses, but none of them produce a positive expectancy. The best row is roughly breakeven on 22 trades, which is indistinguishable from zero.
+
 ## What this says about the strategy
 
-As specified (16-delta shorts, $2 wings, enter when IV rank > 0.5) it loses money in both a crash year and a calm year. Two reasons are visible in the data:
+With end-of-day data over 2024 and 2025, this iron condor has no edge we can measure, at any wing width, entry threshold, or exit rule we tried. Two things are visible in the data:
 
-1. **Entry timing.** IV rank > 0.5 only happens when volatility just spiked, so every 2025 entry is in the February–April selloff. Lowering the threshold to 0.3 adds trades but they lose too.
-2. **Wing width.** $2 wings on a ~$600 underlying collect about $0.55 of credit against $1.45 of max loss. The 16-delta short strikes get touched often enough that the losses outweigh the wins at that ratio.
+1. **Entry timing.** IV rank is high when volatility just spiked, which is when the market is moving, which is when short strikes get hit. Waiting for rank to fall helps but doesn't fix it.
+2. **Credit vs. risk.** A 16-delta short strike gets touched about a third of the time. With $2 wings the credit is ~$0.55 against $1.45 of max loss; the delta exit caps the loss near the credit, so the trade needs a win rate it doesn't have.
 
-## What to test next
+The defaults in `client.py` stay at the spec Yash wrote (16 delta, $2 wings, IV rank 0.5, delta exit 0.30), so the engine integration is built against known behaviour. Every variant above is reachable from the report script for anyone who wants to keep looking.
 
-- Wider wings ($5 or $10): more credit per trade, fewer trades wiped out by a small move.
-- Enter when IV rank is falling day over day, so we sell after the spike rather than during it.
-- Both at once across 2024 and 2025 before changing any default in `client.py`.
+## What would actually be needed
+
+- Intraday quotes, so stops and exits execute when a level is hit instead of at the close. ThetaData's Value tier has them.
+- Many more trades: weekly expirations instead of monthlies, or more underlyings, so 50+ trades a year separate edge from noise.
+- A 2020 or 2022 fixture to see a bear market, not just a two-month selloff.
