@@ -78,6 +78,27 @@ Positive in both years, including the 2025 selloff, with the worst drawdown abou
 
 Asymmetric condor (`--call-delta 0.05`, put at 16) was also positive in both years (+$48, +$31) but found far fewer trades, because a 5-delta call with a $2 wing often isn't in the fixture's strike range.
 
+### Is it a knife-edge?
+
+A result that only holds at one exact parameter is noise. Put-only, trade-more entry, varying one thing at a time (P&L per contract, 2024 / 2025):
+
+| short put delta | 0.10 | 0.12 | 0.16 | 0.20 | 0.25 |
+|---|---|---|---|---|---|
+| 2024 | +64 | +79 | +98 | +89 | +101 |
+| 2025 | +49 | +47 | +91 | +94 | +13 |
+
+| IV rank threshold | 0.0 | 0.1 | 0.2 | 0.3 | 0.4 | 0.5 |
+|---|---|---|---|---|---|---|
+| 2024 | +38 | +65 | +98 | +95 | +49 | +38 |
+| 2025 | +99 | +70 | +91 | +51 | +3 | −9 |
+
+| wing width | $2 | $3 | $5 |
+|---|---|---|---|
+| 2024 | +98 | +178 | +279 |
+| 2025 | +91 | +92 | +226 |
+
+Without the falling-rank filter: +103 / +69. Positive in both years in every cell but one (IV rank ≥ 0.5 in 2025, 3 trades). The effect doesn't depend on any one setting. Wider wings scale it up because the delta exit caps the loss while the credit grows with width.
+
 What this is and isn't:
 - It came from a diagnosis (which side loses) plus a known fact about index options (puts are overpriced, calls aren't), not from scanning parameters until something turned green.
 - 28 trades at mid fills. Real commissions (~$2–3 per round trip) would take about a fifth of each win.
