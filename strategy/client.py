@@ -9,6 +9,8 @@ Rules:
            short put at ~16 delta, short call at ~16 delta, wings $2 further out
   exit   - cost to close <= 50% of the credit received (profit target)
            cost to close >= 2x the credit received (stop)
+           either short strike's |delta| >= max_short_delta (the market is
+           heading for the strike; close before the stop gets gapped through)
            dte <= close_dte, whatever the price (don't ride into expiration)
 """
 
@@ -17,7 +19,7 @@ class CondorStrategy:
 
     def __init__(self, strategy_id="condor", underlying="SPY",
                  min_iv_rank=0.5, short_delta=0.16, wing_width=2.0,
-                 min_dte=25, max_dte=45, close_dte=1, qty=1):
+                 min_dte=25, max_dte=45, close_dte=1, max_short_delta=0.30, qty=1):
         self.strategy_id = strategy_id
         self.underlying = underlying
         self.min_iv_rank = min_iv_rank
@@ -26,6 +28,7 @@ class CondorStrategy:
         self.min_dte = min_dte
         self.max_dte = max_dte
         self.close_dte = close_dte
+        self.max_short_delta = max_short_delta
         self.qty = qty
 
         self.position = None       # dict once an entry is FILLED
@@ -148,6 +151,17 @@ class CondorStrategy:
         sp, lp, sc, lc = legs
         return sp + sc - lp - lc
 
+    def _short_delta_breached(self, chain):
+        pos = self.position
+        for o in chain["options"]:
+            if o["delta"] is None:
+                continue
+            if (o["right"] == "P" and o["strike"] == pos["short_put"]) or \
+               (o["right"] == "C" and o["strike"] == pos["short_call"]):
+                if abs(o["delta"]) >= self.max_short_delta:
+                    return True
+        return False
+
     def _try_exit(self, chain):
         pos = self.position
         if chain["expiry"] != pos["expiry"]:
@@ -159,6 +173,8 @@ class CondorStrategy:
             reason = "profit_target"
         elif cost >= 2.0 * pos["credit"]:
             reason = "stop_loss"
+        elif self._short_delta_breached(chain):
+            reason = "delta_breach"
         elif chain["dte"] <= self.close_dte:
             reason = "expiry"
         else:

@@ -199,6 +199,19 @@ def test_missing_itm_leg_cannot_be_priced():
     assert s.on_chain(ch) == []
 
 
+def test_delta_breach_exit():
+    s = opened_strategy()
+    ch = make_chain(ts=3, spot=590.0)  # drifted 10 toward the put side
+    # short put 583 now 7 points from spot: delta = 0.5 - 0.14 = 0.36 > 0.30
+    for o in ch["options"]:  # keep cost between the profit target and the stop
+        o["bid"] *= 1.2
+        o["ask"] *= 1.2
+    out = s.on_chain(ch)
+    assert len(out) == 1
+    s.on_execution(fill(out[0], ts=4))
+    assert s.closed[0]["reason"] == "delta_breach"
+
+
 def test_exit_ignores_other_expiry():
     s = opened_strategy()
     ch = make_chain(ts=3, expiry="2026-01-16")
@@ -230,4 +243,4 @@ def test_year_replay_trades_and_stays_defined_risk():
     assert len(s.closed) >= 1
     assert s.position is None, "every position should be closed by end of year"
     for t in s.closed:
-        assert t["reason"] in ("profit_target", "stop_loss", "expiry")
+        assert t["reason"] in ("profit_target", "stop_loss", "delta_breach", "expiry")
