@@ -68,12 +68,15 @@ def main():
                         help="only enter once iv_rank has dropped from the previous day")
     parser.add_argument("--max-positions", type=int, default=1)
     parser.add_argument("--time-exit-dte", type=int, default=None)
+    parser.add_argument("--call-delta", type=float, default=None, help="short call delta (default: same as put)")
+    parser.add_argument("--put-only", action="store_true", help="bull put spread, no call side")
     parser.add_argument("--label", default=None)
     args = parser.parse_args()
 
     params = {"min_iv_rank": args.min_iv_rank, "max_short_delta": args.max_short_delta,
               "wing_width": args.wing_width, "enter_on_falling_rank": args.falling_rank,
-              "max_positions": args.max_positions, "time_exit_dte": args.time_exit_dte}
+              "max_positions": args.max_positions, "time_exit_dte": args.time_exit_dte,
+              "call_delta": args.call_delta, "put_only": args.put_only}
     if args.no_delta_exit:
         params["max_short_delta"] = 1.0  # never fires
     events = read_jsonl(args.fixture)
@@ -93,7 +96,8 @@ def main():
         "params": {"min_iv_rank": args.min_iv_rank, "delta_exit": not args.no_delta_exit,
                    "max_short_delta": params["max_short_delta"], "wing_width": args.wing_width,
                    "falling_rank": args.falling_rank, "max_positions": args.max_positions,
-                   "time_exit_dte": args.time_exit_dte},
+                   "time_exit_dte": args.time_exit_dte, "call_delta": args.call_delta,
+                   "put_only": args.put_only},
         "chains": len(events),
         "chains_with_iv_rank": sum(1 for e in events if e["iv_rank"] is not None),
         "summary": summary,

@@ -52,9 +52,42 @@ Wider wings were tried separately and were worse in every case ($5 wings: 2025 �
 
 Every row is negative in both years. The changes raise win rate and shrink losses, but none of them produce a positive expectancy. The best row is roughly breakeven on 22 trades, which is indistinguishable from zero.
 
+## Where the losses come from (2026-11-24)
+
+Before trying anything else, every losing trade was tagged by which short strike the market moved toward:
+
+| | put-side losses | call-side losses |
+|---|---|---|
+| 2024 baseline | 2 (−$15) | 6 (−$113) |
+| 2025 baseline | 2 (−$15) | 2 (−$57) |
+| 2024 trade-more | 2 (−$15) | 6 (−$127) |
+| 2025 trade-more | 2 (−$29) | 5 (−$125) |
+
+About 85% of the money is lost on the call side. That's index skew: SPY puts carry the volatility premium, calls don't. A 16-delta call sits ~2% above spot and gets run over on any ordinary rally, while a 16-delta put sits 4–5% below. The condor was collecting most of its credit from the put side and losing most of its money on the call side.
+
+## Put spread only
+
+Same rules, call legs removed (`--put-only`), with the trade-more entry (`--max-positions 4 --min-iv-rank 0.2 --falling-rank`):
+
+| year | trades | win rate | total P&L / contract | avg win | avg loss | max drawdown | exits |
+|---|---|---|---|---|---|---|---|
+| 2024 | 18 | 83% | **+$98** | +$13 | −$31 | −$40 | 15 profit_target, 3 stop_loss |
+| 2025 | 10 | 90% | **+$91** | +$15 | −$45 | −$45 | 9 profit_target, 1 stop_loss |
+
+Positive in both years, including the 2025 selloff, with the worst drawdown about one losing trade. For comparison the condor on the same entry rules was −$24 and −$30.
+
+Asymmetric condor (`--call-delta 0.05`, put at 16) was also positive in both years (+$48, +$31) but found far fewer trades, because a 5-delta call with a $2 wing often isn't in the fixture's strike range.
+
+What this is and isn't:
+- It came from a diagnosis (which side loses) plus a known fact about index options (puts are overpriced, calls aren't), not from scanning parameters until something turned green.
+- 28 trades at mid fills. Real commissions (~$2–3 per round trip) would take about a fifth of each win.
+- A put spread is long the market. 2024 and 2025 both ended up, so this hasn't been tested in a year that goes down and stays down. 2022 would be the test, and it's on ThetaData's $40 tier.
+
+Defaults in `client.py` are unchanged (the full condor Yash specified), so the engine integration is built against known behaviour. The put-only variant is one flag away.
+
 ## What this says about the strategy
 
-With end-of-day data over 2024 and 2025, this iron condor has no edge we can measure, at any wing width, entry threshold, or exit rule we tried. Two things are visible in the data:
+With end-of-day data over 2024 and 2025, the symmetric iron condor has no edge we can measure, at any wing width, entry threshold, or exit rule we tried. The put side on its own does. Two things are visible in the data:
 
 1. **Entry timing.** IV rank is high when volatility just spiked, which is when the market is moving, which is when short strikes get hit. Waiting for rank to fall helps but doesn't fix it.
 2. **Credit vs. risk.** A 16-delta short strike gets touched about a third of the time. With $2 wings the credit is ~$0.55 against $1.45 of max loss; the delta exit caps the loss near the credit, so the trade needs a win rate it doesn't have.

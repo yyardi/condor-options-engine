@@ -28,7 +28,7 @@ class CondorStrategy:
                  min_iv_rank=0.5, short_delta=0.16, wing_width=2.0,
                  min_dte=25, max_dte=45, close_dte=1, max_short_delta=0.30,
                  enter_on_falling_rank=False, max_positions=1, time_exit_dte=None,
-                 qty=1):
+                 call_delta=None, put_only=False, qty=1):
         self.strategy_id = strategy_id
         self.underlying = underlying
         self.min_iv_rank = min_iv_rank
@@ -41,6 +41,8 @@ class CondorStrategy:
         self.enter_on_falling_rank = enter_on_falling_rank
         self.max_positions = max_positions
         self.time_exit_dte = time_exit_dte
+        self.call_delta = short_delta if call_delta is None else call_delta  # skew: calls can sit further out
+        self.put_only = put_only  # bull put spread instead of a condor
         self.qty = qty
 
         self.positions = {}        # expiry -> position dict, once an entry is FILLED
@@ -120,16 +122,20 @@ class CondorStrategy:
         """Return (short_put, long_put, short_call, long_call) option dicts, or None."""
         opts = chain["options"]
         sp = self._closest_delta(opts, "P", self.short_delta)
-        sc = self._closest_delta(opts, "C", self.short_delta)
-        if sp is None or sc is None:
-            return None
-        if sp["strike"] >= chain["spot"] or sc["strike"] <= chain["spot"]:
-            return None  # chain too thin to find real OTM strikes
+        if sp is None or sp["strike"] >= chain["spot"]:
+            return None  # chain too thin to find a real OTM strike
         puts = self._by_strike(opts, "P")
-        calls = self._by_strike(opts, "C")
         lp = puts.get(round(sp["strike"] - self.wing_width, 2))
+        if lp is None:
+            return None
+        if self.put_only:
+            return sp, lp, None, None
+        sc = self._closest_delta(opts, "C", self.call_delta)
+        if sc is None or sc["strike"] <= chain["spot"]:
+            return None
+        calls = self._by_strike(opts, "C")
         lc = calls.get(round(sc["strike"] + self.wing_width, 2))
-        if lp is None or lc is None:
+        if lc is None:
             return None
         return sp, lp, sc, lc
 
@@ -146,16 +152,21 @@ class CondorStrategy:
         if picked is None:
             return None
         sp, lp, sc, lc = picked
-        credit = self._mid(sp) + self._mid(sc) - self._mid(lp) - self._mid(lc)
+        credit = self._mid(sp) - self._mid(lp)
+        if sc is not None:
+            credit += self._mid(sc) - self._mid(lc)
         if credit <= 0.05:
             return None
         exp = chain["expiry"]
         legs = [
             self._leg(exp, "P", sp["strike"], "SELL"),
             self._leg(exp, "P", lp["strike"], "BUY"),
-            self._leg(exp, "C", sc["strike"], "SELL"),
-            self._leg(exp, "C", lc["strike"], "BUY"),
         ]
+        if sc is not None:
+            legs += [
+                self._leg(exp, "C", sc["strike"], "SELL"),
+                self._leg(exp, "C", lc["strike"], "BUY"),
+            ]
         order = self._order(chain["ts"], legs, credit, "CREDIT")
         self.pending[order["client_order_id"]] = {"kind": "open", "order": order, "expiry": exp, "reason": None}
         return order
@@ -183,13 +194,18 @@ class CondorStrategy:
         legs = [
             self._leg_mid(puts, pos["short_put"], "P", spot),
             self._leg_mid(puts, pos["long_put"], "P", spot),
-            self._leg_mid(calls, pos["short_call"], "C", spot),
-            self._leg_mid(calls, pos["long_call"], "C", spot),
         ]
+        if pos["short_call"] is not None:
+            legs += [
+                self._leg_mid(calls, pos["short_call"], "C", spot),
+                self._leg_mid(calls, pos["long_call"], "C", spot),
+            ]
         if any(m is None for m in legs):
             return None
-        sp, lp, sc, lc = legs
-        return sp + sc - lp - lc
+        cost = legs[0] - legs[1]
+        if len(legs) == 4:
+            cost += legs[2] - legs[3]
+        return cost
 
     def _short_delta_breached(self, chain, pos):
         for o in chain["options"]:
@@ -221,9 +237,12 @@ class CondorStrategy:
         legs = [
             self._leg(exp, "P", pos["short_put"], "BUY"),
             self._leg(exp, "P", pos["long_put"], "SELL"),
-            self._leg(exp, "C", pos["short_call"], "BUY"),
-            self._leg(exp, "C", pos["long_call"], "SELL"),
         ]
+        if pos["short_call"] is not None:
+            legs += [
+                self._leg(exp, "C", pos["short_call"], "BUY"),
+                self._leg(exp, "C", pos["long_call"], "SELL"),
+            ]
         order = self._order(chain["ts"], legs, max(cost, 0.01), "DEBIT")
         self.pending[order["client_order_id"]] = {"kind": "close", "order": order, "expiry": exp, "reason": reason}
         return order
@@ -255,12 +274,13 @@ class CondorStrategy:
         elif state == "FILLED":
             o = p["order"]
             if p["kind"] == "open":
+                legs = o["legs"]
                 self.positions[p["expiry"]] = {
                     "expiry": p["expiry"],
-                    "short_put": o["legs"][0]["instrument"]["strike"],
-                    "long_put": o["legs"][1]["instrument"]["strike"],
-                    "short_call": o["legs"][2]["instrument"]["strike"],
-                    "long_call": o["legs"][3]["instrument"]["strike"],
+                    "short_put": legs[0]["instrument"]["strike"],
+                    "long_put": legs[1]["instrument"]["strike"],
+                    "short_call": legs[2]["instrument"]["strike"] if len(legs) == 4 else None,
+                    "long_call": legs[3]["instrument"]["strike"] if len(legs) == 4 else None,
                     "credit": msg["avg_price"],
                     "opened_ts": msg["ts"],
                 }

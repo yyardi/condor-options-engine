@@ -264,6 +264,32 @@ def test_max_positions_respected():
     assert s.on_chain(make_chain(ts=2, expiry="2026-01-16")) == []
 
 
+def test_put_only_is_two_legs():
+    s = CondorStrategy(put_only=True)
+    o = s.on_chain(make_chain(spot=600.0))[0]
+    assert len(o["legs"]) == 2
+    assert [l["instrument"]["right"] for l in o["legs"]] == ["P", "P"]
+    assert [l["side"] for l in o["legs"]] == ["SELL", "BUY"]
+    assert o["price_type"] == "CREDIT"
+    s.on_execution(fill(o))
+    assert s.position["short_call"] is None
+    # rally: nothing to lose on the call side, put spread decays -> profit target
+    ch = make_chain(ts=3, spot=640.0)
+    out = s.on_chain(ch)
+    assert len(out) == 1 and len(out[0]["legs"]) == 2
+    s.on_execution(fill(out[0], ts=4))
+    assert s.closed[0]["reason"] == "profit_target"
+
+
+def test_call_delta_can_differ_from_put_delta():
+    s = CondorStrategy(call_delta=0.06)
+    o = s.on_chain(make_chain(spot=600.0))[0]
+    sp, lp, sc, lc = [l["instrument"]["strike"] for l in o["legs"]]
+    assert sp == 583.0          # put still at 16 delta
+    assert sc == 622.0          # 0.5 - 0.02 * 22 = 0.06 -> 22 points out
+    assert lc == 624.0
+
+
 def test_exit_ignores_other_expiry():
     s = opened_strategy()
     ch = make_chain(ts=3, expiry="2026-01-16")
