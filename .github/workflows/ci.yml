@@ -18,9 +18,14 @@ jobs:
       run:
         working-directory: engine
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+      # The engine tests build structs with designated initializers and leave the
+      # optional fields out on purpose ("the three optionals stay empty"). GCC 13
+      # and Clang 18 on the runner flag that under -Wextra -Werror; Apple Clang
+      # on our Macs does not. Turn off just that warning here; every other
+      # warning still fails the build.
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-Wno-missing-field-initializers"
       - name: Build
         run: cmake --build build --parallel
       - name: Test
@@ -33,8 +38,8 @@ jobs:
       run:
         working-directory: strategy
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
@@ -51,8 +56,8 @@ jobs:
       run:
         working-directory: analytics
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install
@@ -64,12 +69,12 @@ jobs:
     name: Data (pytest)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Check for data/
         id: check
         run: |
           if [ -d data ]; then echo "present=true" >> "$GITHUB_OUTPUT"; else echo "present=false" >> "$GITHUB_OUTPUT"; echo "No data/ folder yet, nothing to test."; fi
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         if: steps.check.outputs.present == 'true'
         with:
           python-version: "3.12"
@@ -109,8 +114,8 @@ jobs:
       REQUIRE_DB: "1"
       TEST_DATABASE_URL: postgresql://condor:condor@localhost:5432/condor_test
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
@@ -127,10 +132,10 @@ jobs:
       run:
         working-directory: dashboard/web
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
-          node-version: "20"
+          node-version: "22"
           cache: npm
           cache-dependency-path: dashboard/web/package-lock.json
       - name: Install
