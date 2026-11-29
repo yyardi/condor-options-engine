@@ -144,3 +144,27 @@ jobs:
         run: npm test
       - name: Build
         run: npm run build
+
+  e2e:
+    name: End-to-end (Postgres, subscriber, API, web, fake engine)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: dashboard/api/requirements.txt
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: dashboard/web/package-lock.json
+      - name: Install
+        run: |
+          pip install -r dashboard/api/requirements.txt
+          npm ci --prefix dashboard/web
+      # Starts Postgres (docker compose, fresh volume), the subscriber, the API,
+      # the web app and the fake engine, then checks the API and the kill switch.
+      - name: Run
+        run: python dashboard/e2e.py
