@@ -1,14 +1,17 @@
 import { useState } from "react";
 import OrdersPage from "./OrdersPage.jsx";
 import OverviewPage from "./OverviewPage.jsx";
+import PnlPage from "./PnlPage.jsx";
 import PositionsPage from "./PositionsPage.jsx";
 import { usePolling } from "./api.js";
-import { LogoMark, OrdersIcon, OverviewIcon, PositionsIcon } from "./components/Icons.jsx";
+import { LogoMark, OrdersIcon, OverviewIcon, PnlIcon, PositionsIcon } from "./components/Icons.jsx";
+import KillSwitch from "./components/KillSwitch.jsx";
 
 const PAGES = [
   { key: "overview", label: "Overview", icon: OverviewIcon },
   { key: "positions", label: "Positions", icon: PositionsIcon },
   { key: "orders", label: "Orders", icon: OrdersIcon },
+  { key: "pnl", label: "P&L", icon: PnlIcon },
 ];
 
 function ConnectionStatus() {
@@ -66,15 +69,19 @@ export default function App() {
       <div className="main">
         <header className="topbar">
           <h1>{current.label}</h1>
-          <label className="strategy">
-            <span>Strategy</span>
-            <input value={strategyInput} onChange={(e) => setStrategyInput(e.target.value)} spellCheck="false" />
-          </label>
+          <div className="topbar-actions">
+            <label className="strategy">
+              <span>Strategy</span>
+              <input value={strategyInput} onChange={(e) => setStrategyInput(e.target.value)} spellCheck="false" />
+            </label>
+            <KillSwitch />
+          </div>
         </header>
         <main className="content">
           {page === "overview" && <OverviewPage strategyId={strategyId} onOpenOrders={() => setPage("orders")} />}
           {page === "positions" && <PositionsPage strategyId={strategyId} />}
           {page === "orders" && <OrdersPage strategyId={strategyId} />}
+          {page === "pnl" && <PnlPage strategyId={strategyId} />}
         </main>
       </div>
     </div>
