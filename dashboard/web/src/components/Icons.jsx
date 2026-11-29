@@ -42,6 +42,19 @@ export const OrdersIcon = (p) => (
   </Icon>
 );
 
+export const PnlIcon = (p) => (
+  <Icon {...p}>
+    <path d="M4 20V10M10 20V4M16 20v-7M22 20H2" />
+  </Icon>
+);
+
+export const PowerIcon = (p) => (
+  <Icon {...p}>
+    <path d="M12 3v8" />
+    <path d="M6.3 7.2a8 8 0 1 0 11.4 0" />
+  </Icon>
+);
+
 export const LogoMark = ({ size = 28 }) => (
   <svg width={size} height={size} viewBox="0 0 28 28" aria-hidden="true">
     <rect width="28" height="28" rx="7" fill="var(--accent)" />
