@@ -25,7 +25,7 @@ SCHEMA = Path(__file__).resolve().parents[3] / "docs" / "schema.sql"
 # Every test's DATABASE_URL points at the test database, never the real one.
 os.environ["DATABASE_URL"] = TEST_URL
 
-TABLES = "orders, order_legs, fills, positions, strategy_pnl, events"
+TABLES = "orders, order_legs, fills, positions, strategy_pnl, strategy_pnl_history, closed_trades, events"
 
 # One strategy with a filled iron condor and a rejected order; a second strategy
 # so tests can check filtering. Prices in $0.0001 units, ts in nanoseconds.
