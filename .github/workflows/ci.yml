@@ -40,7 +40,7 @@ jobs:
           cache: pip
           cache-dependency-path: .github/workflows/ci.yml
       - name: Install
-        run: pip install pandas pytest
+        run: pip install pandas pytest pyzmq
       - name: Test
         run: pytest -q
 
