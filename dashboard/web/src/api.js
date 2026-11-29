@@ -34,6 +34,24 @@ export function usePolling(path, intervalMs = REFRESH_MS) {
   return { data, error };
 }
 
+// POSTs JSON and returns the parsed reply. A non-2xx reply throws with the API's
+// detail message when it sends one ("engine not reachable on ..."), else HTTP <status>.
+export async function postJson(path, body) {
+  let res;
+  try {
+    res = await fetch(`${API_URL}${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    throw new Error("API offline");
+  }
+  const json = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(typeof json?.detail === "string" ? json.detail : `HTTP ${res.status}`);
+  return json;
+}
+
 const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 
 export function money(value) {
