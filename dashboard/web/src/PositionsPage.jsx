@@ -1,42 +1,66 @@
-import { money, time, usePolling } from "./api.js";
+import { money, shortDate, signedMoney, strike, usePolling } from "./api.js";
+import { ErrorState } from "./OverviewPage.jsx";
 
 export default function PositionsPage({ strategyId }) {
   const { data, error } = usePolling(`/positions?strategy_id=${encodeURIComponent(strategyId)}`);
 
-  if (error && !data) return <p className="error">Could not load positions: {error}. Is the API running?</p>;
-  if (!data) return <p>Loading positions…</p>;
+  if (error && !data) return <ErrorState what="positions" error={error} />;
+  if (!data) return <div className="empty">Loading positions…</div>;
+
+  // Sort puts then calls, by strike, so a condor reads left wing to right wing.
+  const rows = [...data.positions].sort(
+    (a, b) =>
+      (a.instrument.right ?? "").localeCompare(b.instrument.right ?? "") * -1 ||
+      (a.instrument.strike ?? 0) - (b.instrument.strike ?? 0)
+  );
 
   return (
-    <section>
-      <p className="meta">
-        Realized P&amp;L <strong>{money(data.realized_pnl)}</strong> · last update {time(data.ts)}
-        {error && <span className="error"> · refresh failed: {error}</span>}
-      </p>
-      {data.positions.length === 0 ? (
-        <p>No open positions for {strategyId}.</p>
+    <section className="card">
+      <header className="card-head">
+        <div>
+          <h2>Open positions</h2>
+          <p className="muted">
+            {rows.length} {rows.length === 1 ? "leg" : "legs"} · realized P&amp;L {signedMoney(data.realized_pnl)}
+          </p>
+        </div>
+      </header>
+      {rows.length === 0 ? (
+        <div className="empty">No open positions for {strategyId}.</div>
       ) : (
-        <table>
+        <table className="table">
           <thead>
             <tr>
-              <th>Underlying</th>
+              <th>Contract</th>
               <th>Expiry</th>
-              <th>Type</th>
+              <th>Side</th>
               <th className="num">Strike</th>
               <th className="num">Qty</th>
               <th className="num">Avg price</th>
+              <th className="num">Premium</th>
             </tr>
           </thead>
           <tbody>
-            {data.positions.map((p) => {
+            {rows.map((p) => {
               const i = p.instrument;
+              const type = i.right === "C" ? "Call" : i.right === "P" ? "Put" : "Stock";
+              const mult = i.right ? 100 : 1;
+              const premium = -p.qty * mult * p.avg_price;
               return (
                 <tr key={`${i.underlying}-${i.expiry}-${i.right}-${i.strike}`}>
-                  <td>{i.underlying}</td>
-                  <td>{i.expiry ?? "-"}</td>
-                  <td>{i.right === "C" ? "Call" : i.right === "P" ? "Put" : "Stock"}</td>
-                  <td className="num">{i.strike ?? "-"}</td>
-                  <td className={`num ${p.qty < 0 ? "short" : "long"}`}>{p.qty}</td>
+                  <td>
+                    <div className="contract">
+                      <span className="ticker">{i.underlying}</span>
+                      <span className={`tag tag-${type.toLowerCase()}`}>{type}</span>
+                    </div>
+                  </td>
+                  <td className="muted">{shortDate(i.expiry)}</td>
+                  <td>
+                    <span className={`side ${p.qty < 0 ? "side-short" : "side-long"}`}>{p.qty < 0 ? "Short" : "Long"}</span>
+                  </td>
+                  <td className="num">{strike(i.strike)}</td>
+                  <td className="num">{p.qty > 0 ? `+${p.qty}` : p.qty}</td>
                   <td className="num">{money(p.avg_price)}</td>
+                  <td className={`num ${premium >= 0 ? "tone-good" : "tone-bad"}`}>{signedMoney(premium)}</td>
                 </tr>
               );
             })}

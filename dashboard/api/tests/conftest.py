@@ -2,10 +2,11 @@
 truncated and re-seeded before every test.
 
 Needs the Postgres from docker-compose.yml running. If it isn't reachable the
-database tests are skipped with a message instead of failing.
+database tests are skipped with a message, unless REQUIRE_DB=1 is set (CI sets
+it), in which case they fail so a broken database can't pass as a skip.
 
 Override the server with TEST_DATABASE_URL (default
-postgresql://condor:condor@localhost:5432/condor_test).
+postgresql://condor:condor@localhost:$POSTGRES_PORT/condor_test, port 5432 if unset).
 """
 
 import os
@@ -16,7 +17,8 @@ import pytest
 
 TEST_DB = "condor_test"
 TEST_URL = os.environ.get(
-    "TEST_DATABASE_URL", f"postgresql://condor:condor@localhost:5432/{TEST_DB}"
+    "TEST_DATABASE_URL",
+    f"postgresql://condor:condor@localhost:{os.environ.get('POSTGRES_PORT', '5432')}/{TEST_DB}",
 )
 SCHEMA = Path(__file__).resolve().parents[3] / "docs" / "schema.sql"
 
@@ -58,7 +60,10 @@ def test_database() -> str:
     try:
         admin = psycopg.connect(_server_url(TEST_URL), autocommit=True, connect_timeout=3)
     except psycopg.OperationalError as e:
-        pytest.skip(f"Postgres not reachable (start it with `docker compose up -d`): {e}")
+        message = f"Postgres not reachable at {_server_url(TEST_URL)} (start it with `docker compose up -d`): {e}"
+        if os.environ.get("REQUIRE_DB") == "1":
+            pytest.fail(message)
+        pytest.skip(message)
     with admin:
         admin.execute(f"DROP DATABASE IF EXISTS {TEST_DB} WITH (FORCE)")
         admin.execute(f"CREATE DATABASE {TEST_DB}")
