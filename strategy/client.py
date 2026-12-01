@@ -1,15 +1,24 @@
 """Iron condor strategy, written against the messages in interface.md.
 
 This is the decision logic only. It takes CHAIN and EXECUTION messages in and
-hands CREATE_ORDER messages back. Wiring it to ZeroMQ is a separate step, so
-the same code runs against a replay file in tests and against the engine live.
+hands CREATE_ORDER messages back. Wiring it to ZeroMQ is in runner.py, so the
+same code runs against a replay file in tests and against the engine live.
 
 Rules:
-  entry  - no open or pending position, iv_rank >= min_iv_rank, 25 <= dte <= 45
-           short put at ~16 delta, short call at ~16 delta, wings $2 further out
+  entry  - iv_rank >= min_iv_rank (and falling from yesterday, if enabled),
+           min_dte <= dte <= max_dte, no position or pending order on that
+           expiry already, fewer than max_positions open
+           short put at ~short_delta, short call at ~short_delta, wings
+           wing_width further out
   exit   - cost to close <= 50% of the credit received (profit target)
            cost to close >= 2x the credit received (stop)
+           either short strike's |delta| >= max_short_delta (the market is
+           heading for the strike; close before the stop gets gapped through)
+           dte <= time_exit_dte, if set (don't sit through the gamma weeks)
            dte <= close_dte, whatever the price (don't ride into expiration)
+
+Positions are tracked per expiry. With max_positions=1 (the default) this
+behaves exactly like the single-position version.
 """
 
 
@@ -17,7 +26,9 @@ class CondorStrategy:
 
     def __init__(self, strategy_id="condor", underlying="SPY",
                  min_iv_rank=0.5, short_delta=0.16, wing_width=2.0,
-                 min_dte=25, max_dte=45, close_dte=1, qty=1):
+                 min_dte=25, max_dte=45, close_dte=1, max_short_delta=0.30,
+                 enter_on_falling_rank=False, max_positions=1, time_exit_dte=None,
+                 call_delta=None, put_only=False, qty=1):
         self.strategy_id = strategy_id
         self.underlying = underlying
         self.min_iv_rank = min_iv_rank
@@ -26,14 +37,29 @@ class CondorStrategy:
         self.min_dte = min_dte
         self.max_dte = max_dte
         self.close_dte = close_dte
+        self.max_short_delta = max_short_delta
+        self.enter_on_falling_rank = enter_on_falling_rank
+        self.max_positions = max_positions
+        self.time_exit_dte = time_exit_dte
+        self.call_delta = short_delta if call_delta is None else call_delta  # skew: calls can sit further out
+        self.put_only = put_only  # bull put spread instead of a condor
         self.qty = qty
 
-        self.position = None       # dict once an entry is FILLED
-        self.pending = None        # client_order_id of an order we're waiting on
-        self.pending_kind = None   # "open" or "close"
-        self.pending_order = None  # the CREATE_ORDER we sent, kept until it fills
+        self.positions = {}        # expiry -> position dict, once an entry is FILLED
+        self.pending = {}          # client_order_id -> {"kind": "open"/"close", "order": ..., "expiry": ..., "reason": ...}
         self.closed = []           # finished trades, for the backtester
         self._order_count = 0
+        self._rank_today = None    # (ts, iv_rank) of the current day
+        self._rank_prev = None     # (ts, iv_rank) of the previous day seen
+
+    # ---- compatibility with the single-position interface -------------------
+
+    @property
+    def position(self):
+        """The one open position, or None. Only meaningful with max_positions=1."""
+        if not self.positions:
+            return None
+        return next(iter(self.positions.values()))
 
     # ---- helpers -----------------------------------------------------------
 
@@ -75,27 +101,50 @@ class CondorStrategy:
             "legs": legs,
         }
 
+    def _pending_for(self, expiry):
+        return any(p["expiry"] == expiry for p in self.pending.values())
+
+    def _note_rank(self, chain):
+        """Remember today's and yesterday's iv_rank (all chains on a day share one)."""
+        if chain["iv_rank"] is None:
+            return
+        if self._rank_today is None or chain["ts"] != self._rank_today[0]:
+            self._rank_prev = self._rank_today
+            self._rank_today = (chain["ts"], chain["iv_rank"])
+
+    def _rank_is_falling(self):
+        return (self._rank_prev is not None and self._rank_today is not None
+                and self._rank_today[1] < self._rank_prev[1])
+
     # ---- entry -------------------------------------------------------------
 
     def pick_strikes(self, chain):
         """Return (short_put, long_put, short_call, long_call) option dicts, or None."""
         opts = chain["options"]
         sp = self._closest_delta(opts, "P", self.short_delta)
-        sc = self._closest_delta(opts, "C", self.short_delta)
-        if sp is None or sc is None:
-            return None
-        if sp["strike"] >= chain["spot"] or sc["strike"] <= chain["spot"]:
-            return None  # chain too thin to find real OTM strikes
+        if sp is None or sp["strike"] >= chain["spot"]:
+            return None  # chain too thin to find a real OTM strike
         puts = self._by_strike(opts, "P")
-        calls = self._by_strike(opts, "C")
         lp = puts.get(round(sp["strike"] - self.wing_width, 2))
+        if lp is None:
+            return None
+        if self.put_only:
+            return sp, lp, None, None
+        sc = self._closest_delta(opts, "C", self.call_delta)
+        if sc is None or sc["strike"] <= chain["spot"]:
+            return None
+        calls = self._by_strike(opts, "C")
         lc = calls.get(round(sc["strike"] + self.wing_width, 2))
-        if lp is None or lc is None:
+        if lc is None:
             return None
         return sp, lp, sc, lc
 
     def _try_enter(self, chain):
+        if len(self.positions) + sum(1 for p in self.pending.values() if p["kind"] == "open") >= self.max_positions:
+            return None
         if chain["iv_rank"] is None or chain["iv_rank"] < self.min_iv_rank:
+            return None
+        if self.enter_on_falling_rank and not self._rank_is_falling():
             return None
         if not (self.min_dte <= chain["dte"] <= self.max_dte):
             return None
@@ -103,20 +152,23 @@ class CondorStrategy:
         if picked is None:
             return None
         sp, lp, sc, lc = picked
-        credit = self._mid(sp) + self._mid(sc) - self._mid(lp) - self._mid(lc)
+        credit = self._mid(sp) - self._mid(lp)
+        if sc is not None:
+            credit += self._mid(sc) - self._mid(lc)
         if credit <= 0.05:
             return None
         exp = chain["expiry"]
         legs = [
             self._leg(exp, "P", sp["strike"], "SELL"),
             self._leg(exp, "P", lp["strike"], "BUY"),
-            self._leg(exp, "C", sc["strike"], "SELL"),
-            self._leg(exp, "C", lc["strike"], "BUY"),
         ]
+        if sc is not None:
+            legs += [
+                self._leg(exp, "C", sc["strike"], "SELL"),
+                self._leg(exp, "C", lc["strike"], "BUY"),
+            ]
         order = self._order(chain["ts"], legs, credit, "CREDIT")
-        self.pending = order["client_order_id"]
-        self.pending_kind = "open"
-        self.pending_order = order
+        self.pending[order["client_order_id"]] = {"kind": "open", "order": order, "expiry": exp, "reason": None}
         return order
 
     # ---- exit --------------------------------------------------------------
@@ -131,34 +183,52 @@ class CondorStrategy:
         otm = strike < spot if right == "P" else strike > spot
         return 0.0 if otm else None
 
-    def cost_to_close(self, chain):
-        """What it costs (debit, per share) to buy back the open condor at mids."""
-        pos = self.position
+    def cost_to_close(self, chain, pos=None):
+        """What it costs (debit, per share) to buy back a condor at mids."""
+        pos = pos or self.positions.get(chain["expiry"])
+        if pos is None:
+            return None
         spot = chain["spot"]
         puts = {o["strike"]: o for o in chain["options"] if o["right"] == "P"}
         calls = {o["strike"]: o for o in chain["options"] if o["right"] == "C"}
         legs = [
             self._leg_mid(puts, pos["short_put"], "P", spot),
             self._leg_mid(puts, pos["long_put"], "P", spot),
-            self._leg_mid(calls, pos["short_call"], "C", spot),
-            self._leg_mid(calls, pos["long_call"], "C", spot),
         ]
+        if pos["short_call"] is not None:
+            legs += [
+                self._leg_mid(calls, pos["short_call"], "C", spot),
+                self._leg_mid(calls, pos["long_call"], "C", spot),
+            ]
         if any(m is None for m in legs):
             return None
-        sp, lp, sc, lc = legs
-        return sp + sc - lp - lc
+        cost = legs[0] - legs[1]
+        if len(legs) == 4:
+            cost += legs[2] - legs[3]
+        return cost
 
-    def _try_exit(self, chain):
-        pos = self.position
-        if chain["expiry"] != pos["expiry"]:
-            return None
-        cost = self.cost_to_close(chain)
+    def _short_delta_breached(self, chain, pos):
+        for o in chain["options"]:
+            if o["delta"] is None:
+                continue
+            if (o["right"] == "P" and o["strike"] == pos["short_put"]) or \
+               (o["right"] == "C" and o["strike"] == pos["short_call"]):
+                if abs(o["delta"]) >= self.max_short_delta:
+                    return True
+        return False
+
+    def _try_exit(self, chain, pos):
+        cost = self.cost_to_close(chain, pos)
         if cost is None:
             return None
         if cost <= 0.5 * pos["credit"]:
             reason = "profit_target"
         elif cost >= 2.0 * pos["credit"]:
             reason = "stop_loss"
+        elif self._short_delta_breached(chain, pos):
+            reason = "delta_breach"
+        elif self.time_exit_dte is not None and chain["dte"] <= self.time_exit_dte:
+            reason = "time_exit"
         elif chain["dte"] <= self.close_dte:
             reason = "expiry"
         else:
@@ -167,14 +237,14 @@ class CondorStrategy:
         legs = [
             self._leg(exp, "P", pos["short_put"], "BUY"),
             self._leg(exp, "P", pos["long_put"], "SELL"),
-            self._leg(exp, "C", pos["short_call"], "BUY"),
-            self._leg(exp, "C", pos["long_call"], "SELL"),
         ]
+        if pos["short_call"] is not None:
+            legs += [
+                self._leg(exp, "C", pos["short_call"], "BUY"),
+                self._leg(exp, "C", pos["long_call"], "SELL"),
+            ]
         order = self._order(chain["ts"], legs, max(cost, 0.01), "DEBIT")
-        self.pending = order["client_order_id"]
-        self.pending_kind = "close"
-        self.pending_order = order
-        self._exit_reason = reason
+        self.pending[order["client_order_id"]] = {"kind": "close", "order": order, "expiry": exp, "reason": reason}
         return order
 
     # ---- message handlers --------------------------------------------------
@@ -183,46 +253,45 @@ class CondorStrategy:
         """Handle one CHAIN message. Returns a list of commands to send (0 or 1)."""
         if chain["underlying"] != self.underlying:
             return []
-        if self.pending is not None:
+        self._note_rank(chain)
+        exp = chain["expiry"]
+        if self._pending_for(exp):
             return []
-        if self.position is None:
-            order = self._try_enter(chain)
+        if exp in self.positions:
+            order = self._try_exit(chain, self.positions[exp])
         else:
-            order = self._try_exit(chain)
+            order = self._try_enter(chain)
         return [order] if order else []
 
     def on_execution(self, msg):
         """Handle one EXECUTION message for this strategy."""
-        if msg["client_order_id"] != self.pending:
+        p = self.pending.get(msg["client_order_id"])
+        if p is None:
             return
         state = msg["state"]
         if state in ("RISK_REJECTED", "REJECTED", "CANCELLED"):
-            self._clear_pending()
+            del self.pending[msg["client_order_id"]]
         elif state == "FILLED":
-            if self.pending_kind == "open":
-                o = self.pending_order
-                self.position = {
-                    "expiry": o["legs"][0]["instrument"]["expiry"],
-                    "short_put": o["legs"][0]["instrument"]["strike"],
-                    "long_put": o["legs"][1]["instrument"]["strike"],
-                    "short_call": o["legs"][2]["instrument"]["strike"],
-                    "long_call": o["legs"][3]["instrument"]["strike"],
+            o = p["order"]
+            if p["kind"] == "open":
+                legs = o["legs"]
+                self.positions[p["expiry"]] = {
+                    "expiry": p["expiry"],
+                    "short_put": legs[0]["instrument"]["strike"],
+                    "long_put": legs[1]["instrument"]["strike"],
+                    "short_call": legs[2]["instrument"]["strike"] if len(legs) == 4 else None,
+                    "long_call": legs[3]["instrument"]["strike"] if len(legs) == 4 else None,
                     "credit": msg["avg_price"],
                     "opened_ts": msg["ts"],
                 }
             else:
+                pos = self.positions.pop(p["expiry"])
                 self.closed.append({
-                    **self.position,
+                    **pos,
                     "debit": msg["avg_price"],
-                    "pnl": (self.position["credit"] - msg["avg_price"]) * 100 * self.qty,
+                    "pnl": (pos["credit"] - msg["avg_price"]) * 100 * self.qty,
                     "closed_ts": msg["ts"],
-                    "reason": self._exit_reason,
+                    "reason": p["reason"],
                 })
-                self.position = None
-            self._clear_pending()
+            del self.pending[msg["client_order_id"]]
         # SENT / ACKED / PARTIAL: keep waiting
-
-    def _clear_pending(self):
-        self.pending = None
-        self.pending_kind = None
-        self.pending_order = None

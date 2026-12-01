@@ -1,0 +1,67 @@
+{
+  "fixture": "SPY_2025.jsonl",
+  "params": {
+    "min_iv_rank": 0.5,
+    "delta_exit": true,
+    "max_short_delta": 0.3,
+    "wing_width": 5.0,
+    "falling_rank": true
+  },
+  "chains": 475,
+  "chains_with_iv_rank": 391,
+  "summary": {
+    "trades": 3,
+    "wins": 1,
+    "win_rate": 0.333,
+    "total_pnl": -50.0,
+    "avg_win": 82.0,
+    "avg_loss": -66.0,
+    "max_drawdown": -132.0,
+    "exits": {
+      "delta_breach": 2,
+      "profit_target": 1
+    }
+  },
+  "trades": [
+    {
+      "opened": "2025-04-02",
+      "closed": "2025-04-03",
+      "expiry": "2025-05-16",
+      "short_put": 532.0,
+      "long_put": 527.0,
+      "short_call": 600.0,
+      "long_call": 605.0,
+      "credit": 1.3,
+      "debit": 1.84,
+      "pnl": -54.0,
+      "reason": "delta_breach"
+    },
+    {
+      "opened": "2025-04-07",
+      "closed": "2025-04-09",
+      "expiry": "2025-05-16",
+      "short_put": 442.0,
+      "long_put": 437.0,
+      "short_call": 560.0,
+      "long_call": 565.0,
+      "credit": 1.41,
+      "debit": 2.19,
+      "pnl": -78.0,
+      "reason": "delta_breach"
+    },
+    {
+      "opened": "2025-04-11",
+      "closed": "2025-04-17",
+      "expiry": "2025-05-16",
+      "short_put": 476.0,
+      "long_put": 471.0,
+      "short_call": 578.0,
+      "long_call": 583.0,
+      "credit": 1.45,
+      "debit": 0.63,
+      "pnl": 82.0,
+      "reason": "profit_target"
+    }
+  ],
+  "still_open": false
+}
