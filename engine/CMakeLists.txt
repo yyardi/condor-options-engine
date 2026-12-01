@@ -25,6 +25,7 @@ add_library(engine_core
   src/money.cpp
   src/enums.cpp
   src/mock_gateway.cpp
+  src/state_machine.cpp
 )
 
 # json stays an implementation detail: it is used only inside .cpp files,
@@ -44,6 +45,9 @@ add_executable(engine_tests
   tests/version_test.cpp
   tests/money_test.cpp
   tests/enums_test.cpp
+  tests/types_test.cpp
+  tests/events_test.cpp
+  tests/state_machine_test.cpp
   tests/mock_gateway_test.cpp
 )
 target_link_libraries(engine_tests PRIVATE engine_core GTest::gtest_main)

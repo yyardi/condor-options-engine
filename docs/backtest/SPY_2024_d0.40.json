@@ -1,0 +1,117 @@
+{
+  "fixture": "SPY_2024.jsonl",
+  "params": {
+    "min_iv_rank": 0.5,
+    "delta_exit": true,
+    "max_short_delta": 0.4
+  },
+  "chains": 517,
+  "chains_with_iv_rank": 409,
+  "summary": {
+    "trades": 7,
+    "wins": 4,
+    "win_rate": 0.571,
+    "total_pnl": 6.0,
+    "avg_win": 34.5,
+    "avg_loss": -44.0,
+    "max_drawdown": -132.0,
+    "exits": {
+      "delta_breach": 3,
+      "profit_target": 4
+    }
+  },
+  "trades": [
+    {
+      "opened": "2024-02-12",
+      "closed": "2024-03-14",
+      "expiry": "2024-03-15",
+      "short_put": 482.0,
+      "long_put": 480.0,
+      "short_call": 519.0,
+      "long_call": 521.0,
+      "credit": 0.48,
+      "debit": 0.04,
+      "pnl": 44.0,
+      "reason": "profit_target"
+    },
+    {
+      "opened": "2024-03-15",
+      "closed": "2024-04-10",
+      "expiry": "2024-04-19",
+      "short_put": 490.0,
+      "long_put": 488.0,
+      "short_call": 531.0,
+      "long_call": 533.0,
+      "credit": 0.5,
+      "debit": 0.13,
+      "pnl": 37.0,
+      "reason": "profit_target"
+    },
+    {
+      "opened": "2024-04-10",
+      "closed": "2024-04-26",
+      "expiry": "2024-05-17",
+      "short_put": 491.0,
+      "long_put": 489.0,
+      "short_call": 537.0,
+      "long_call": 539.0,
+      "credit": 0.54,
+      "debit": 0.26,
+      "pnl": 28.0,
+      "reason": "profit_target"
+    },
+    {
+      "opened": "2024-07-19",
+      "closed": "2024-08-05",
+      "expiry": "2024-08-16",
+      "short_put": 526.0,
+      "long_put": 524.0,
+      "short_call": 570.0,
+      "long_call": 572.0,
+      "credit": 0.5,
+      "debit": 0.92,
+      "pnl": -42.0,
+      "reason": "delta_breach"
+    },
+    {
+      "opened": "2024-08-08",
+      "closed": "2024-08-16",
+      "expiry": "2024-09-20",
+      "short_put": 492.0,
+      "long_put": 490.0,
+      "short_call": 562.0,
+      "long_call": 564.0,
+      "credit": 0.56,
+      "debit": 0.91,
+      "pnl": -35.0,
+      "reason": "delta_breach"
+    },
+    {
+      "opened": "2024-09-09",
+      "closed": "2024-09-19",
+      "expiry": "2024-10-18",
+      "short_put": 513.0,
+      "long_put": 511.0,
+      "short_call": 572.0,
+      "long_call": 574.0,
+      "credit": 0.56,
+      "debit": 1.11,
+      "pnl": -55.0,
+      "reason": "delta_breach"
+    },
+    {
+      "opened": "2024-10-01",
+      "closed": "2024-10-31",
+      "expiry": "2024-11-15",
+      "short_put": 531.0,
+      "long_put": 529.0,
+      "short_call": 600.0,
+      "long_call": 602.0,
+      "credit": 0.55,
+      "debit": 0.26,
+      "pnl": 29.0,
+      "reason": "profit_target"
+    }
+  ],
+  "still_open": false
+}

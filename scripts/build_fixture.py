@@ -1,8 +1,10 @@
 """Pull a year of SPY chains from ThetaData and write a replay fixture.
 
 Usage:
-    python scripts/build_fixture.py 2025            # calendar year
-    python scripts/build_fixture.py 2025 --symbol SPY --out fixtures/SPY_2025.jsonl
+    python scripts/build_fixture.py 2025                 # one calendar year
+    python scripts/build_fixture.py 2024 2025            # several: iv_rank in 2025
+                                                         # uses 2024 as lookback
+Writes one file per year, fixtures/<symbol>_<year>.jsonl.
 
 Pulls one week at a time (the API is happier with small ranges), keeps only
 what the iron condor strategy looks at, converts to CHAIN events, and writes
@@ -22,7 +24,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import pandas as pd
 from thetadata import ThetaClient
@@ -68,17 +70,16 @@ def filter_chain(chain):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("year", type=int)
+    parser.add_argument("years", type=int, nargs="+")
     parser.add_argument("--symbol", default="SPY")
-    parser.add_argument("--out", default=None)
     args = parser.parse_args()
 
-    out = args.out or f"fixtures/{args.symbol}_{args.year}.jsonl"
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     client = ThetaClient(dataframe_type="pandas", dotenv_path=os.path.join(here, ".env"))
 
-    start = date(args.year, 1, 1)
-    stop = min(date(args.year, 12, 31), date.today() - timedelta(days=1))
+    years = sorted(args.years)
+    start = date(years[0], 1, 1)
+    stop = min(date(years[-1], 12, 31), date.today() - timedelta(days=1))
 
     chains = []
     d = start
@@ -92,14 +93,16 @@ def main():
         d = end + timedelta(days=1)
 
     full = pd.concat(chains).reset_index(drop=True)
-    events = build_events(full)
-    os.makedirs(os.path.dirname(out), exist_ok=True)
-    write_jsonl(events, out)
+    events = build_events(full)  # iv_rank sees every year loaded, so later years get real lookback
+    os.makedirs("fixtures", exist_ok=True)
 
-    ranked = sum(1 for e in events if e["iv_rank"] is not None)
-    print(f"\n{len(full)} rows -> {len(events)} CHAIN events -> {out}")
-    print(f"days: {full['quote_date'].nunique()}, events with iv_rank: {ranked}")
-    print(f"file size: {os.path.getsize(out) / 1e6:.1f} MB")
+    print(f"\n{len(full)} rows -> {len(events)} CHAIN events, {full['quote_date'].nunique()} days")
+    for year in years:
+        year_events = [e for e in events if datetime.fromtimestamp(e["ts"] / 1e9, timezone.utc).year == year]
+        out = f"fixtures/{args.symbol}_{year}.jsonl"
+        write_jsonl(year_events, out)
+        ranked = sum(1 for e in year_events if e["iv_rank"] is not None)
+        print(f"{out}: {len(year_events)} events, {ranked} with iv_rank, {os.path.getsize(out) / 1e6:.1f} MB")
 
 
 if __name__ == "__main__":

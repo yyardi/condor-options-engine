@@ -809,3 +809,113 @@ nav {
     bottom: 16px;
   }
 }
+.payoff .tick-mark {
+  stroke: var(--text-3);
+}
+.payoff .area-profit {
+  fill: var(--good-soft);
+}
+.payoff .area-loss {
+  fill: rgba(255, 122, 122, 0.08);
+}
+.payoff .curve {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+.payoff .breakeven {
+  fill: var(--bg);
+  stroke: var(--text);
+  stroke-width: 1.5;
+}
+.payoff .crosshair {
+  stroke: var(--text-3);
+  stroke-dasharray: 2 4;
+}
+.payoff .hover-dot {
+  fill: var(--accent);
+  stroke: var(--bg);
+  stroke-width: 2;
+}
+
+.payoff-readout {
+  display: flex;
+  gap: 22px;
+  min-height: 20px;
+  padding: 6px 8px 0;
+  font-size: 13px;
+  color: var(--text-2);
+}
+
+/* ---------- misc ---------- */
+
+.muted {
+  color: var(--text-3);
+}
+.small {
+  font-size: 12px;
+}
+.tone-good {
+  color: var(--good);
+}
+.tone-bad {
+  color: var(--bad);
+}
+
+.empty {
+  padding: 36px 20px;
+  color: var(--text-3);
+  font-size: 14px;
+  text-align: center;
+}
+
+.error-state {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--text);
+}
+
+@media (max-width: 1100px) {
+  .stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 820px) {
+  .shell {
+    grid-template-columns: 1fr;
+  }
+  .sidebar {
+    position: static;
+    height: auto;
+    flex-direction: row;
+    align-items: center;
+    flex-wrap: wrap;
+    padding: 14px 16px;
+  }
+  .brand {
+    padding: 0 12px 0 0;
+  }
+  .nav-label,
+  .sidebar-foot .small {
+    display: none;
+  }
+  nav {
+    flex-direction: row;
+  }
+  .sidebar-foot {
+    margin: 0 0 0 auto;
+    padding: 0;
+    border: none;
+  }
+  .topbar,
+  .content {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+  .table-wrap,
+  .card {
+    overflow-x: auto;
+  }
+}
