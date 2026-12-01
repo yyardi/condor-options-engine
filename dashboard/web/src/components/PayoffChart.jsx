@@ -1,31 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { money, signedMoney } from "../api.js";
 import { payoffCurve } from "../payoff.js";
+import { niceTicks, useWidth } from "./chartUtils.js";
 
 const H = 280;
 const PAD = { top: 20, right: 20, bottom: 36, left: 76 };
-
-// Round tick spacing (1, 2, 2.5, 5 x 10^n) giving about `target` ticks.
-function niceTicks(min, max, target = 7) {
-  const raw = (max - min) / target;
-  const pow = 10 ** Math.floor(Math.log10(raw));
-  const step = [1, 2, 2.5, 5, 10].map((m) => m * pow).find((s) => s >= raw);
-  const ticks = [];
-  for (let v = Math.ceil(min / step) * step; v <= max; v += step) ticks.push(Math.round(v * 1e6) / 1e6);
-  return ticks;
-}
-
-// Tracks the rendered width so the SVG is drawn 1:1 and text stays 12px at any size.
-function useWidth(ref, fallback = 760) {
-  const [width, setWidth] = useState(fallback);
-  useEffect(() => {
-    if (!ref.current || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(([entry]) => setWidth(Math.max(320, Math.floor(entry.contentRect.width))));
-    ro.observe(ref.current);
-    return () => ro.disconnect();
-  }, [ref]);
-  return width;
-}
 
 // P&L at expiry across underlying prices. Profit area above zero, loss below.
 export default function PayoffChart({ positions, analysis }) {

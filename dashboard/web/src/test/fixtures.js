@@ -69,3 +69,46 @@ export function mockApi(routes) {
   vi.stubGlobal("fetch", fetchMock);
   return { fetchMock, calls };
 }
+
+// /pnl: one condor closed for +$25, a second for -$35.
+export const PNL = {
+  strategy_id: "condor",
+  realized_pnl: -10.0,
+  history: [
+    { ts: 1761436805000000000, realized_pnl: 0.0 },
+    { ts: 1761523200000000000, realized_pnl: 25.0 },
+    { ts: 1762128000000000000, realized_pnl: 25.0 },
+    { ts: 1762732800000000000, realized_pnl: -10.0 },
+  ],
+  trades: [
+    {
+      trade_id: 2,
+      underlying: "SPY",
+      expiry: "2026-12-18",
+      legs: [
+        { underlying: "SPY", expiry: "2026-12-18", right: "P", strike: 625.0, qty: 1, avg_price: 1.05 },
+        { underlying: "SPY", expiry: "2026-12-18", right: "P", strike: 627.0, qty: -1, avg_price: 1.3 },
+        { underlying: "SPY", expiry: "2026-12-18", right: "C", strike: 677.0, qty: 1, avg_price: 0.73 },
+        { underlying: "SPY", expiry: "2026-12-18", right: "C", strike: 675.0, qty: -1, avg_price: 1.0 },
+      ],
+      qty: 1,
+      entry_credit: 52.0,
+      exit_debit: 87.0,
+      realized_pnl: -35.0,
+      closed_ts: 1762732800000000000,
+    },
+    {
+      trade_id: 1,
+      underlying: "SPY",
+      expiry: "2026-11-06",
+      legs: CONDOR.map((p) => ({ ...p.instrument, qty: p.qty, avg_price: p.avg_price })),
+      qty: 1,
+      entry_credit: 40.0,
+      exit_debit: 15.0,
+      realized_pnl: 25.0,
+      closed_ts: 1761523200000000000,
+    },
+  ],
+};
+
+export const EMPTY_PNL = { strategy_id: "condor", realized_pnl: 0.0, history: [], trades: [] };

@@ -1,5 +1,6 @@
 -- Condor storage schema (PostgreSQL 16): orders, order_legs, fills, positions,
--- strategy_pnl, events. Follows interface.md (Condor Interface Spec v1).
+-- strategy_pnl, strategy_pnl_history, closed_trades, events.
+-- Follows interface.md (Condor Interface Spec v1).
 -- Applied automatically by dashboard/docker-compose.yml on first start.
 --
 -- Conventions (interface.md section 1):
@@ -53,18 +54,20 @@ CREATE TABLE order_legs (
     PRIMARY KEY (order_id, leg_index)
 );
 
--- One row per leg fill reported in a FILL event.
+-- One row per fill of an order: every EXECUTION message that raises filled_qty.
+-- The engine reports fills in order terms (Engine::handle(FillEvent) turns the
+-- leg fills into units of the whole order at a net price), so that is what the
+-- dashboard can record exactly: qty is order units filled, price is the net
+-- price per unit (credit or debit per the order's price_type). The legs are in
+-- order_legs; leg quantity is qty times the leg's ratio.
 CREATE TABLE fills (
     fill_id     BIGINT  GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     order_id    TEXT    NOT NULL REFERENCES orders (order_id) ON DELETE CASCADE,
-    underlying  TEXT    NOT NULL,
-    expiry      DATE,
-    "right"     TEXT    CHECK ("right" IN ('C', 'P')),
-    strike      BIGINT,
-    side        TEXT    NOT NULL CHECK (side IN ('BUY', 'SELL')),
     qty         INTEGER NOT NULL CHECK (qty > 0),
-    price       BIGINT  NOT NULL,
-    ts          BIGINT  NOT NULL
+    price       BIGINT  NOT NULL,                         -- net price per unit, $0.0001
+    filled_qty  INTEGER NOT NULL,                         -- order's total filled_qty after this fill
+    ts          BIGINT  NOT NULL,
+    UNIQUE (order_id, filled_qty)                         -- the same fill can't be recorded twice
 );
 
 CREATE INDEX idx_fills_order ON fills (order_id);
@@ -96,8 +99,38 @@ CREATE TABLE strategy_pnl (
     updated_ts    BIGINT  NOT NULL                        -- ts of the last POSITION message applied
 );
 
+-- realized_pnl after every POSITION message, for the cumulative P&L curve.
+CREATE TABLE strategy_pnl_history (
+    strategy_id   TEXT    NOT NULL,
+    ts            BIGINT  NOT NULL,
+    realized_pnl  BIGINT  NOT NULL,
+    PRIMARY KEY (strategy_id, ts)
+);
+
+-- One row per position close: a POSITION message that moved realized_pnl.
+-- The engine publishes POSITION after every fill, so each row is one closing
+-- order (for the condor strategy, one condor). legs are the positions that
+-- shrank, with the average price they were opened at.
+CREATE TABLE closed_trades (
+    trade_id      BIGINT  GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    strategy_id   TEXT    NOT NULL,
+    underlying    TEXT,                                   -- NULL if the closed legs span underlyings
+    expiry        DATE,                                   -- NULL if they span expiries
+    legs          JSONB   NOT NULL,                       -- [{underlying, expiry, right, strike, qty, avg_price}]; qty as held (short < 0), prices as decimals
+    qty           INTEGER NOT NULL,                       -- contracts closed (smallest leg)
+    entry_credit  BIGINT  NOT NULL,                       -- premium collected (+) or paid (-) opening those legs, dollars in $0.0001
+    realized_pnl  BIGINT  NOT NULL,                       -- change in realized_pnl, dollars in $0.0001
+    closed_ts     BIGINT  NOT NULL
+);
+
+CREATE INDEX idx_closed_trades_strategy ON closed_trades (strategy_id, closed_ts DESC);
+
 -- Append-only log of the engine queue (interface.md section 2), so a run can be
 -- inspected or replayed. payload is the event as JSON.
+-- The dashboard writes it from what it can see: each EXECUTION message under the
+-- event that caused it (ACKED -> ORDER_ACK, PARTIAL/FILLED -> FILL,
+-- REJECTED -> ORDER_REJECT, CANCELLED -> CANCEL_ACK, the rest -> COMMAND), and
+-- each KILL it sends as a COMMAND. payload.topic holds the ZeroMQ topic.
 CREATE TABLE events (
     event_id    BIGINT  GENERATED ALWAYS AS IDENTITY PRIMARY KEY,   -- preserves queue order
     ts          BIGINT  NOT NULL,
