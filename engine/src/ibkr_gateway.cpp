@@ -1,0 +1,618 @@
+#include "condor/ibkr_gateway.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <stdexcept>
+#include <thread>
+#include <utility>
+#include <vector>
+
+// IB TWS API (global namespace). condor::Order and ::Order coexist in this
+// file, so IB types are always written fully qualified.
+#include "CommonDefs.h"
+#include "Contract.h"
+#include "Decimal.h"
+#include "DefaultEWrapper.h"
+#include "EClientSocket.h"
+#include "EReader.h"
+#include "EReaderOSSignal.h"
+#include "Execution.h"
+#include "Order.h"
+#include "OrderCancel.h"
+
+namespace condor {
+namespace {
+
+Timestamp now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+// "20261106" (IB) <-> "2026-11-06" (interface.md)
+std::string ib_to_iso(const std::string& ib_date) {
+    if (ib_date.size() != 8) return ib_date;
+    return ib_date.substr(0, 4) + "-" + ib_date.substr(4, 2) + "-" + ib_date.substr(6, 2);
+}
+int days_to_expiry(const std::string& ib_date) {
+    if (ib_date.size() != 8) return 0;
+    const std::chrono::year_month_day ymd{
+        std::chrono::year(std::stoi(ib_date.substr(0, 4))),
+        std::chrono::month(static_cast<unsigned>(std::stoi(ib_date.substr(4, 2)))),
+        std::chrono::day(static_cast<unsigned>(std::stoi(ib_date.substr(6, 2))))};
+    const auto today = std::chrono::floor<std::chrono::days>(std::chrono::system_clock::now());
+    return static_cast<int>((std::chrono::sys_days(ymd) - today).count());
+}
+
+::Contract stock_contract(const std::string& underlying) {
+    ::Contract c;
+    c.symbol = underlying;
+    c.secType = "STK";
+    c.exchange = "SMART";
+    c.currency = "USD";
+    return c;
+}
+
+std::optional<double> unset_to_null(double value) {
+    if (value == UNSET_DOUBLE || value == DBL_MAX) return std::nullopt;
+    return value;
+}
+
+// conid lookup key for one option leg
+std::string leg_key(const std::string& underlying, const std::string& iso_expiry,
+                    std::int64_t strike_units, Right right) {
+    return underlying + "|" + iso_expiry + "|" + std::to_string(strike_units) + "|" +
+           std::string(to_string(right));
+}
+
+}  // namespace
+
+struct IbkrGateway::Impl : DefaultEWrapper {
+    explicit Impl(IbkrConfig cfg)
+        : config(std::move(cfg)), signal(1000 /*ms wait timeout*/), client(this, &signal) {}
+
+    ~Impl() override { shutdown(); }
+
+    // ---- wiring -----------------------------------------------------------
+    IbkrConfig config;
+    EReaderOSSignal signal;
+    EClientSocket client;
+    std::unique_ptr<EReader> reader;
+    std::thread msg_thread;
+    std::vector<std::thread> chain_threads;
+    std::atomic<bool> running{false};
+    GatewayListener* listener = nullptr;
+
+    std::mutex mutex;
+    std::condition_variable cv;
+
+    // ---- request/response state (all guarded by mutex) ---------------------
+    std::atomic<int> next_req_id{1000};
+    int next_order_id = -1;  // from nextValidId
+
+    std::map<int, std::vector<::ContractDetails>> contract_results;
+    std::set<int> contract_done;
+
+    struct OptParamsRow {
+        std::string exchange;
+        std::set<std::string> expirations;  // "YYYYMMDD"
+        std::set<double> strikes;
+    };
+    std::map<int, std::vector<OptParamsRow>> opt_params;
+    std::set<int> opt_params_done;
+
+    // streaming underlying ticks, one per subscribed underlying
+    struct StockTicks {
+        std::string underlying;
+        Money bid, ask, last;
+        int32_t bid_size = 0, ask_size = 0;
+    };
+    std::map<int, StockTicks> stock_ticks;  // req id -> state
+
+    // one in-flight snapshot row
+    struct SnapshotRow {
+        Money strike;
+        Right right = Right::CALL;
+        std::optional<Money> bid, ask;
+        std::optional<double> iv, delta, gamma, vega, theta;
+        bool done = false;
+    };
+    std::map<int, SnapshotRow> snapshot_rows;  // req id -> row
+
+    std::map<std::string, int> leg_conids;  // leg_key() -> conid
+
+    struct LiveOrder {
+        std::string engine_id;
+        bool acked = false;
+        bool terminal = false;
+    };
+    std::map<int, LiveOrder> live_orders;            // IB order id -> state
+    std::map<std::string, int> ib_id_by_engine_id;
+
+    int request_id() { return next_req_id++; }
+
+    template <typename Predicate>
+    bool wait_for(std::unique_lock<std::mutex>& lock, Predicate pred) {
+        return cv.wait_for(lock, std::chrono::milliseconds(config.request_timeout_ms), pred);
+    }
+
+    // ---- lifecycle ----------------------------------------------------------
+    bool connect() {
+        if (!client.eConnect(config.host.c_str(), config.port, config.client_id, false))
+            return false;
+        running = true;
+        reader = std::make_unique<EReader>(&client, &signal);
+        reader->start();
+        msg_thread = std::thread([this] {
+            while (running && client.isConnected()) {
+                signal.waitForSignal();
+                if (running) reader->processMsgs();
+            }
+        });
+        // wait for TWS to hand out order ids; connection works without it,
+        // submit() just rejects until it arrives
+        std::unique_lock<std::mutex> lock(mutex);
+        wait_for(lock, [this] { return next_order_id > 0; });
+        return true;
+    }
+
+    void shutdown() {
+        running = false;
+        if (client.isConnected()) client.eDisconnect();
+        signal.issueSignal();
+        if (msg_thread.joinable()) msg_thread.join();
+        for (std::thread& t : chain_threads)
+            if (t.joinable()) t.join();
+        chain_threads.clear();
+    }
+
+    // ---- market data pipeline (runs on its own thread per underlying) -------
+    void run_market_data(const std::string& underlying) {
+        // 1. resolve the underlying conid
+        const int conid = resolve_underlying_conid(underlying);
+        if (conid == 0) {
+            std::fprintf(stderr, "IbkrGateway: could not resolve %s\n", underlying.c_str());
+            return;
+        }
+
+        // 2. stream underlying ticks
+        const int tick_req = request_id();
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stock_ticks[tick_req].underlying = underlying;
+        }
+        client.reqMktData(tick_req, stock_contract(underlying), "", false, false, nullptr);
+
+        // 3. option chain parameters -> front expiry
+        const std::string expiry_ib = front_expiry(underlying, conid);
+        if (expiry_ib.empty() || !running) return;
+
+        // 4. wait for a spot price, then pick strikes around it
+        const Money spot = wait_for_spot(tick_req);
+        if (spot.units == 0 || !running) return;
+
+        // 5. conids for every option of that expiry; keep the window we want
+        std::vector<std::pair<Money, Right>> window;  // (strike, right), sorted
+        if (!discover_option_conids(underlying, expiry_ib, spot, window) || window.empty())
+            return;
+
+        // 6. snapshot loop
+        while (running) {
+            emit_chain_snapshot(underlying, expiry_ib, window, tick_req);
+            for (int waited = 0; running && waited < config.snapshot_interval_ms; waited += 100)
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
+
+    int resolve_underlying_conid(const std::string& underlying) {
+        const int req = request_id();
+        client.reqContractDetails(req, stock_contract(underlying));
+        std::unique_lock<std::mutex> lock(mutex);
+        if (!wait_for(lock, [&] { return contract_done.count(req) > 0; })) return 0;
+        const auto& results = contract_results[req];
+        return results.empty() ? 0 : results.front().contract.conId;
+    }
+
+    std::string front_expiry(const std::string& underlying, int conid) {
+        const int req = request_id();
+        client.reqSecDefOptParams(req, underlying, "", "STK", conid);
+        std::unique_lock<std::mutex> lock(mutex);
+        if (!wait_for(lock, [&] { return opt_params_done.count(req) > 0; })) return {};
+        const auto& rows = opt_params[req];
+        const OptParamsRow* chosen = nullptr;
+        for (const auto& row : rows)
+            if (row.exchange == "SMART") chosen = &row;
+        if (!chosen && !rows.empty()) chosen = &rows.front();
+        if (!chosen) return {};
+        // expirations are "YYYYMMDD", so lexicographic order is date order
+        const std::string today = [] {
+            char buf[16];
+            const auto t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+            std::tm tm_utc{};
+            gmtime_r(&t, &tm_utc);
+            std::strftime(buf, sizeof buf, "%Y%m%d", &tm_utc);
+            return std::string(buf);
+        }();
+        for (const std::string& expiry : chosen->expirations)
+            if (expiry >= today) return expiry;
+        return {};
+    }
+
+    Money wait_for_spot(int tick_req) {
+        std::unique_lock<std::mutex> lock(mutex);
+        wait_for(lock, [&] {
+            const StockTicks& t = stock_ticks[tick_req];
+            return t.last.units > 0 || (t.bid.units > 0 && t.ask.units > 0);
+        });
+        const StockTicks& t = stock_ticks[tick_req];
+        if (t.last.units > 0) return t.last;
+        if (t.bid.units > 0 && t.ask.units > 0) return Money{(t.bid.units + t.ask.units) / 2};
+        return Money{0};
+    }
+
+    bool discover_option_conids(const std::string& underlying, const std::string& expiry_ib,
+                                Money spot, std::vector<std::pair<Money, Right>>& window) {
+        ::Contract opt;
+        opt.symbol = underlying;
+        opt.secType = "OPT";
+        opt.exchange = "SMART";
+        opt.currency = "USD";
+        opt.lastTradeDateOrContractMonth = expiry_ib;
+        const int req = request_id();
+        client.reqContractDetails(req, opt);
+
+        std::unique_lock<std::mutex> lock(mutex);
+        if (!wait_for(lock, [&] { return contract_done.count(req) > 0; })) return false;
+
+        const std::string iso = ib_to_iso(expiry_ib);
+        std::set<std::int64_t> strikes;
+        for (const ::ContractDetails& details : contract_results[req]) {
+            const ::Contract& c = details.contract;
+            const auto right = parse_right(c.right.substr(0, 1));
+            if (!right) continue;
+            const Money strike = Money::from_double(c.strike);
+            leg_conids[leg_key(underlying, iso, strike.units, *right)] = c.conId;
+            strikes.insert(strike.units);
+        }
+        contract_results.erase(req);
+
+        // keep strikes_each_side around spot
+        std::vector<std::int64_t> sorted(strikes.begin(), strikes.end());
+        if (sorted.empty()) return false;
+        const auto at_or_above = std::lower_bound(sorted.begin(), sorted.end(), spot.units);
+        const auto first =
+            at_or_above - std::min<std::ptrdiff_t>(config.strikes_each_side,
+                                                   at_or_above - sorted.begin());
+        const auto last = at_or_above + std::min<std::ptrdiff_t>(config.strikes_each_side,
+                                                                 sorted.end() - at_or_above);
+        for (auto it = first; it != last; ++it) {
+            for (Right right : {Right::CALL, Right::PUT}) {
+                if (leg_conids.count(leg_key(underlying, iso, *it, right)))
+                    window.emplace_back(Money{*it}, right);
+            }
+        }
+        return true;
+    }
+
+    void emit_chain_snapshot(const std::string& underlying, const std::string& expiry_ib,
+                             const std::vector<std::pair<Money, Right>>& window, int tick_req) {
+        const std::string iso = ib_to_iso(expiry_ib);
+        std::vector<int> req_ids;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            snapshot_rows.clear();
+        }
+        for (const auto& [strike, right] : window) {
+            int conid = 0;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                conid = leg_conids[leg_key(underlying, iso, strike.units, right)];
+            }
+            ::Contract by_conid;
+            by_conid.conId = conid;
+            by_conid.exchange = "SMART";
+            const int req = request_id();
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                SnapshotRow& row = snapshot_rows[req];
+                row.strike = strike;
+                row.right = right;
+            }
+            req_ids.push_back(req);
+            client.reqMktData(req, by_conid, "", true /*snapshot*/, false, nullptr);
+        }
+
+        std::unique_lock<std::mutex> lock(mutex);
+        wait_for(lock, [&] {
+            return std::all_of(req_ids.begin(), req_ids.end(),
+                               [&](int id) { return snapshot_rows[id].done; });
+        });
+
+        ChainEvent ev;
+        ev.ts = now_ns();
+        ev.underlying = underlying;
+        ev.expiry = iso;
+        ev.dte = days_to_expiry(expiry_ib);
+        const StockTicks& t = stock_ticks[tick_req];
+        ev.spot = t.last.units > 0 ? t.last : Money{(t.bid.units + t.ask.units) / 2};
+        for (int id : req_ids) {
+            const SnapshotRow& row = snapshot_rows[id];
+            if (!row.bid || !row.ask) continue;  // no two-sided quote this round
+            OptionQuote q;
+            q.strike = row.strike;
+            q.right = row.right;
+            q.bid = *row.bid;
+            q.ask = *row.ask;
+            q.iv = row.iv;
+            q.delta = row.delta;
+            q.gamma = row.gamma;
+            q.vega = row.vega;
+            q.theta = row.theta;
+            ev.options.push_back(std::move(q));
+        }
+        snapshot_rows.clear();
+        if (listener && !ev.options.empty()) listener->on_chain(ev);
+    }
+
+    // ---- orders -------------------------------------------------------------
+    void submit(const Order& order) {
+        if (!listener) throw std::logic_error("IbkrGateway: no listener set");
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!client.isConnected()) {
+            listener->on_order_reject({order.order_id, "not connected to TWS", now_ns()});
+            return;
+        }
+        if (next_order_id <= 0) {
+            listener->on_order_reject(
+                {order.order_id, "no order id from TWS yet", now_ns()});
+            return;
+        }
+
+        ::Contract bag;
+        bag.secType = "BAG";
+        bag.currency = "USD";
+        bag.exchange = "SMART";
+        auto legs = ::Contract::ComboLegListSPtr(new ::Contract::ComboLegList);
+        for (const OrderLeg& leg : order.legs) {
+            const Instrument& instrument = leg.instrument;
+            bag.symbol = instrument.underlying;
+            if (!instrument.expiry || !instrument.right || !instrument.strike) {
+                listener->on_order_reject(
+                    {order.order_id, "leg is not an option: " + instrument.underlying, now_ns()});
+                return;
+            }
+            const std::string key = leg_key(instrument.underlying, *instrument.expiry,
+                                            instrument.strike->units, *instrument.right);
+            const auto it = leg_conids.find(key);
+            if (it == leg_conids.end()) {
+                listener->on_order_reject(
+                    {order.order_id, "no conid for leg " + key + " (subscribe first)", now_ns()});
+                return;
+            }
+            auto combo = ::ComboLegSPtr(new ::ComboLeg);
+            combo->conId = it->second;
+            combo->ratio = leg.ratio;
+            combo->action = std::string(to_string(leg.side));
+            combo->exchange = "SMART";
+            legs->push_back(combo);
+        }
+        bag.comboLegs = legs;
+
+        ::Order ib_order;
+        ib_order.action = "BUY";  // leg sides carry the direction
+        ib_order.orderType = "LMT";
+        ib_order.tif = std::string(to_string(order.tif));
+        ib_order.totalQuantity = DecimalFunctions::doubleToDecimal(order.qty);
+        // IB combo convention: a net credit is a negative limit price
+        ib_order.lmtPrice = order.price_type == PriceType::CREDIT
+                                ? -order.limit_price.to_double()
+                                : order.limit_price.to_double();
+
+        const int ib_id = next_order_id++;
+        live_orders[ib_id] = {order.order_id, false, false};
+        ib_id_by_engine_id[order.order_id] = ib_id;
+        client.placeOrder(ib_id, bag, ib_order);
+    }
+
+    void cancel(const std::string& order_id) {
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto it = ib_id_by_engine_id.find(order_id);
+        if (it == ib_id_by_engine_id.end()) return;
+        client.cancelOrder(it->second, ::OrderCancel());
+    }
+
+    // ---- EWrapper callbacks (reader thread) ---------------------------------
+    void nextValidId(int orderId) override {
+        std::lock_guard<std::mutex> lock(mutex);
+        next_order_id = orderId;
+        cv.notify_all();
+    }
+
+    void contractDetails(int reqId, const ::ContractDetails& details) override {
+        std::lock_guard<std::mutex> lock(mutex);
+        contract_results[reqId].push_back(details);
+    }
+
+    void contractDetailsEnd(int reqId) override {
+        std::lock_guard<std::mutex> lock(mutex);
+        contract_done.insert(reqId);
+        cv.notify_all();
+    }
+
+    void securityDefinitionOptionalParameter(int reqId, const std::string& exchange,
+                                             int /*underlyingConId*/,
+                                             const std::string& /*tradingClass*/,
+                                             const std::string& /*multiplier*/,
+                                             const std::set<std::string>& expirations,
+                                             const std::set<double>& strikes) override {
+        std::lock_guard<std::mutex> lock(mutex);
+        opt_params[reqId].push_back({exchange, expirations, strikes});
+    }
+
+    void securityDefinitionOptionalParameterEnd(int reqId) override {
+        std::lock_guard<std::mutex> lock(mutex);
+        opt_params_done.insert(reqId);
+        cv.notify_all();
+    }
+
+    void tickPrice(int reqId, ::TickType field, double price, const TickAttrib&) override {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (auto stock = stock_ticks.find(reqId); stock != stock_ticks.end()) {
+            if (price <= 0) return;
+            StockTicks& t = stock->second;
+            if (field == BID) t.bid = Money::from_double(price);
+            else if (field == ASK) t.ask = Money::from_double(price);
+            else if (field == LAST) t.last = Money::from_double(price);
+            else return;
+            cv.notify_all();
+            if (listener && t.bid.units > 0 && t.ask.units > 0) {
+                TickEvent ev;
+                ev.instrument.underlying = t.underlying;
+                ev.bid = t.bid;
+                ev.ask = t.ask;
+                ev.bid_size = t.bid_size;
+                ev.ask_size = t.ask_size;
+                ev.last = t.last;
+                ev.ts = now_ns();
+                listener->on_tick(ev);
+            }
+            return;
+        }
+        if (auto row = snapshot_rows.find(reqId); row != snapshot_rows.end() && price > 0) {
+            if (field == BID) row->second.bid = Money::from_double(price);
+            else if (field == ASK) row->second.ask = Money::from_double(price);
+        }
+    }
+
+    void tickSize(int reqId, ::TickType field, Decimal size) override {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (auto stock = stock_ticks.find(reqId); stock != stock_ticks.end()) {
+            const auto value = static_cast<int32_t>(DecimalFunctions::decimalToDouble(size));
+            if (field == BID_SIZE) stock->second.bid_size = value;
+            else if (field == ASK_SIZE) stock->second.ask_size = value;
+        }
+    }
+
+    void tickOptionComputation(int reqId, ::TickType tickType, int /*tickAttrib*/,
+                               double impliedVol, double delta, double /*optPrice*/,
+                               double /*pvDividend*/, double gamma, double vega, double theta,
+                               double /*undPrice*/) override {
+        if (tickType != MODEL_OPTION) return;
+        std::lock_guard<std::mutex> lock(mutex);
+        if (auto row = snapshot_rows.find(reqId); row != snapshot_rows.end()) {
+            row->second.iv = unset_to_null(impliedVol);
+            row->second.delta = unset_to_null(delta);
+            row->second.gamma = unset_to_null(gamma);
+            row->second.vega = unset_to_null(vega);
+            row->second.theta = unset_to_null(theta);
+        }
+    }
+
+    void tickSnapshotEnd(int reqId) override {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (auto row = snapshot_rows.find(reqId); row != snapshot_rows.end()) {
+            row->second.done = true;
+            cv.notify_all();
+        }
+    }
+
+    void orderStatus(int orderId, const std::string& status, Decimal /*filled*/,
+                     Decimal /*remaining*/, double /*avgFillPrice*/, long long /*permId*/,
+                     int /*parentId*/, double /*lastFillPrice*/, int /*clientId*/,
+                     const std::string& /*whyHeld*/, double /*mktCapPrice*/) override {
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto it = live_orders.find(orderId);
+        if (it == live_orders.end() || !listener) return;
+        LiveOrder& order = it->second;
+        if ((status == "Submitted" || status == "PreSubmitted") && !order.acked) {
+            order.acked = true;
+            listener->on_order_ack({order.engine_id, std::to_string(orderId), now_ns()});
+        } else if ((status == "Cancelled" || status == "ApiCancelled") && !order.terminal) {
+            order.terminal = true;
+            listener->on_cancel_ack({order.engine_id, now_ns()});
+        } else if (status == "Inactive" && !order.terminal) {
+            order.terminal = true;
+            listener->on_order_reject({order.engine_id, "inactive at broker", now_ns()});
+        } else if (status == "Filled") {
+            order.terminal = true;  // fills themselves arrive via execDetails
+        }
+    }
+
+    void execDetails(int /*reqId*/, const ::Contract& contract,
+                     const ::Execution& execution) override {
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto it = live_orders.find(execution.orderId);
+        if (it == live_orders.end() || !listener) return;
+
+        LegFill fill;
+        fill.instrument.underlying = contract.symbol;
+        if (!contract.lastTradeDateOrContractMonth.empty())
+            fill.instrument.expiry = ib_to_iso(contract.lastTradeDateOrContractMonth);
+        if (!contract.right.empty())
+            if (auto right = parse_right(contract.right.substr(0, 1))) fill.instrument.right = *right;
+        if (contract.strike > 0) fill.instrument.strike = Money::from_double(contract.strike);
+        fill.side = execution.side == "BOT" ? Side::BUY : Side::SELL;
+        fill.qty = static_cast<int32_t>(DecimalFunctions::decimalToDouble(execution.shares));
+        fill.price = Money::from_double(execution.price);
+
+        FillEvent ev;
+        ev.order_id = it->second.engine_id;
+        ev.legs = {std::move(fill)};
+        ev.ts = now_ns();
+        listener->on_fill(ev);
+    }
+
+    void error(int id, long long /*errorTimeMs*/, int errorCode, const std::string& errorString,
+               const std::string& /*advancedOrderRejectJson*/) override {
+        if (errorCode == 1100 || errorCode == 2110) {  // connectivity lost
+            if (listener) listener->on_disconnect(errorString);
+            return;
+        }
+        if (errorCode >= 2000 && errorCode < 3000) return;  // informational
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto it = live_orders.find(id);
+        if (it != live_orders.end() && !it->second.terminal) {
+            it->second.terminal = true;
+            if (listener)
+                listener->on_order_reject({it->second.engine_id,
+                                           std::to_string(errorCode) + ": " + errorString,
+                                           now_ns()});
+            return;
+        }
+        std::fprintf(stderr, "IbkrGateway: error id=%d code=%d %s\n", id, errorCode,
+                     errorString.c_str());
+    }
+
+    void connectionClosed() override {
+        const bool was_running = running.exchange(false);
+        if (was_running && listener) listener->on_disconnect("TWS connection closed");
+    }
+};
+
+IbkrGateway::IbkrGateway(IbkrConfig config) : impl_(std::make_unique<Impl>(std::move(config))) {}
+
+IbkrGateway::~IbkrGateway() = default;
+
+bool IbkrGateway::connect() { return impl_->connect(); }
+
+void IbkrGateway::disconnect() { impl_->shutdown(); }
+
+void IbkrGateway::subscribe(const std::string& underlying) {
+    impl_->chain_threads.emplace_back(
+        [impl = impl_.get(), underlying] { impl->run_market_data(underlying); });
+}
+
+void IbkrGateway::submit(const Order& order) { impl_->submit(order); }
+
+void IbkrGateway::cancel(const std::string& order_id) { impl_->cancel(order_id); }
+
+void IbkrGateway::set_listener(GatewayListener* listener) { impl_->listener = listener; }
+
+}  // namespace condor

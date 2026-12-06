@@ -100,3 +100,49 @@ target_compile_definitions(engine_tests PRIVATE
 include(GoogleTest)
 gtest_discover_tests(engine_tests)
 
+# ---- IBKR gateway (opt-in) ----------------------------------------------------
+# Needs the IB TWS API C++ client and Intel's decimal library; both are pulled
+# into engine/third_party/ (git-ignored) by scripts/fetch_tws_api.sh.
+option(CONDOR_WITH_IBKR "Build the IBKR gateway (run scripts/fetch_tws_api.sh first)" OFF)
+if(CONDOR_WITH_IBKR)
+  set(CONDOR_TWS_API_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/twsapi"
+      CACHE PATH "Directory containing the TWS API client/ sources")
+  set(CONDOR_INTEL_BID_LIB "${CMAKE_CURRENT_SOURCE_DIR}/third_party/intelbid/libbid.a"
+      CACHE FILEPATH "Intel RDFP decimal static library")
+  file(GLOB TWSAPI_SOURCES "${CONDOR_TWS_API_DIR}/client/*.cpp")
+  if(NOT TWSAPI_SOURCES)
+    message(FATAL_ERROR
+      "CONDOR_WITH_IBKR=ON but ${CONDOR_TWS_API_DIR}/client has no sources - run scripts/fetch_tws_api.sh")
+  endif()
+
+  # The 10.x client ships protoc-3.12-generated message code; 3.20.3 is the
+  # newest runtime that still accepts it (21.x raised the generated-code floor).
+  set(protobuf_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  set(protobuf_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+  set(protobuf_INSTALL OFF CACHE BOOL "" FORCE)
+  set(protobuf_WITH_ZLIB OFF CACHE BOOL "" FORCE)
+  set(protobuf_BUILD_PROTOC_BINARIES OFF CACHE BOOL "" FORCE)
+  FetchContent_Declare(
+    protobuf
+    URL https://github.com/protocolbuffers/protobuf/archive/refs/tags/v3.12.4.tar.gz
+    SOURCE_SUBDIR cmake  # 3.x keeps its CMakeLists there
+    PATCH_COMMAND ""
+  )
+  set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+  FetchContent_MakeAvailable(protobuf)
+  unset(CMAKE_POLICY_VERSION_MINIMUM)
+
+  file(GLOB TWSAPI_PB_SOURCES "${CONDOR_TWS_API_DIR}/client/protobufUnix/*.pb.cc")
+  add_library(twsapi_client STATIC ${TWSAPI_SOURCES} ${TWSAPI_PB_SOURCES})
+  # third-party code: its headers compile as system headers, its own warnings stay off
+  target_include_directories(twsapi_client SYSTEM PUBLIC
+    "${CONDOR_TWS_API_DIR}/client" "${CONDOR_TWS_API_DIR}/client/protobufUnix")
+  target_link_libraries(twsapi_client PUBLIC "${CONDOR_INTEL_BID_LIB}" protobuf::libprotobuf)
+  target_compile_options(twsapi_client PRIVATE -w)
+
+  target_sources(engine_core PRIVATE src/ibkr_gateway.cpp)
+  target_link_libraries(engine_core PRIVATE twsapi_client)
+  target_sources(engine_tests PRIVATE tests/ibkr_gateway_test.cpp)
+  target_link_libraries(engine_tests PRIVATE twsapi_client)
+endif()
+
