@@ -1,5 +1,7 @@
 #include "condor/ibkr_gateway.h"
 
+#include "condor/ibkr_order_flow.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -130,17 +132,24 @@ struct IbkrGateway::Impl : DefaultEWrapper {
 
     struct LiveOrder {
         std::string engine_id;
-        bool acked = false;
-        bool terminal = false;
+        IbkrOrderTracker tracker;
     };
     std::map<int, LiveOrder> live_orders;            // IB order id -> state
     std::map<std::string, int> ib_id_by_engine_id;
+    IbkrFillAggregator fills;
+
+    // The vendored EClientSocket buffers sends without a lock, so every call
+    // into the IB client goes through this mutex. Order: take `mutex` before
+    // `send_mutex` when both are needed; never wait on `cv` holding it.
+    std::mutex send_mutex;
 
     int request_id() { return next_req_id++; }
 
+    // Waits for pred, a timeout, or shutdown. Callers re-check running.
     template <typename Predicate>
     bool wait_for(std::unique_lock<std::mutex>& lock, Predicate pred) {
-        return cv.wait_for(lock, std::chrono::milliseconds(config.request_timeout_ms), pred);
+        return cv.wait_for(lock, std::chrono::milliseconds(config.request_timeout_ms),
+                           [&] { return !running || pred(); });
     }
 
     // ---- lifecycle ----------------------------------------------------------
@@ -165,6 +174,10 @@ struct IbkrGateway::Impl : DefaultEWrapper {
 
     void shutdown() {
         running = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            cv.notify_all();  // release any pipeline thread stuck in wait_for
+        }
         if (client.isConnected()) client.eDisconnect();
         signal.issueSignal();
         if (msg_thread.joinable()) msg_thread.join();
@@ -188,7 +201,10 @@ struct IbkrGateway::Impl : DefaultEWrapper {
             std::lock_guard<std::mutex> lock(mutex);
             stock_ticks[tick_req].underlying = underlying;
         }
-        client.reqMktData(tick_req, stock_contract(underlying), "", false, false, nullptr);
+        {
+            std::lock_guard<std::mutex> send_lock(send_mutex);
+            client.reqMktData(tick_req, stock_contract(underlying), "", false, false, nullptr);
+        }
 
         // 3. option chain parameters -> front expiry
         const std::string expiry_ib = front_expiry(underlying, conid);
@@ -213,7 +229,10 @@ struct IbkrGateway::Impl : DefaultEWrapper {
 
     int resolve_underlying_conid(const std::string& underlying) {
         const int req = request_id();
-        client.reqContractDetails(req, stock_contract(underlying));
+        {
+            std::lock_guard<std::mutex> send_lock(send_mutex);
+            client.reqContractDetails(req, stock_contract(underlying));
+        }
         std::unique_lock<std::mutex> lock(mutex);
         if (!wait_for(lock, [&] { return contract_done.count(req) > 0; })) return 0;
         const auto& results = contract_results[req];
@@ -222,7 +241,10 @@ struct IbkrGateway::Impl : DefaultEWrapper {
 
     std::string front_expiry(const std::string& underlying, int conid) {
         const int req = request_id();
-        client.reqSecDefOptParams(req, underlying, "", "STK", conid);
+        {
+            std::lock_guard<std::mutex> send_lock(send_mutex);
+            client.reqSecDefOptParams(req, underlying, "", "STK", conid);
+        }
         std::unique_lock<std::mutex> lock(mutex);
         if (!wait_for(lock, [&] { return opt_params_done.count(req) > 0; })) return {};
         const auto& rows = opt_params[req];
@@ -266,7 +288,10 @@ struct IbkrGateway::Impl : DefaultEWrapper {
         opt.currency = "USD";
         opt.lastTradeDateOrContractMonth = expiry_ib;
         const int req = request_id();
-        client.reqContractDetails(req, opt);
+        {
+            std::lock_guard<std::mutex> send_lock(send_mutex);
+            client.reqContractDetails(req, opt);
+        }
 
         std::unique_lock<std::mutex> lock(mutex);
         if (!wait_for(lock, [&] { return contract_done.count(req) > 0; })) return false;
@@ -304,11 +329,9 @@ struct IbkrGateway::Impl : DefaultEWrapper {
     void emit_chain_snapshot(const std::string& underlying, const std::string& expiry_ib,
                              const std::vector<std::pair<Money, Right>>& window, int tick_req) {
         const std::string iso = ib_to_iso(expiry_ib);
+        // rows are tracked per round by req id, so concurrent subscriptions
+        // never touch each other's in-flight rows
         std::vector<int> req_ids;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            snapshot_rows.clear();
-        }
         for (const auto& [strike, right] : window) {
             int conid = 0;
             {
@@ -326,14 +349,18 @@ struct IbkrGateway::Impl : DefaultEWrapper {
                 row.right = right;
             }
             req_ids.push_back(req);
+            std::lock_guard<std::mutex> send_lock(send_mutex);
             client.reqMktData(req, by_conid, "", true /*snapshot*/, false, nullptr);
         }
 
         std::unique_lock<std::mutex> lock(mutex);
         wait_for(lock, [&] {
-            return std::all_of(req_ids.begin(), req_ids.end(),
-                               [&](int id) { return snapshot_rows[id].done; });
+            return std::all_of(req_ids.begin(), req_ids.end(), [&](int id) {
+                const auto it = snapshot_rows.find(id);
+                return it != snapshot_rows.end() && it->second.done;
+            });
         });
+        if (!running) return;
 
         ChainEvent ev;
         ev.ts = now_ns();
@@ -357,7 +384,7 @@ struct IbkrGateway::Impl : DefaultEWrapper {
             q.theta = row.theta;
             ev.options.push_back(std::move(q));
         }
-        snapshot_rows.clear();
+        for (int id : req_ids) snapshot_rows.erase(id);  // this round's rows only
         if (listener && !ev.options.empty()) listener->on_chain(ev);
     }
 
@@ -380,6 +407,7 @@ struct IbkrGateway::Impl : DefaultEWrapper {
         bag.currency = "USD";
         bag.exchange = "SMART";
         auto legs = ::Contract::ComboLegListSPtr(new ::Contract::ComboLegList);
+        std::vector<IbkrLegPlan> plans;
         for (const OrderLeg& leg : order.legs) {
             const Instrument& instrument = leg.instrument;
             bag.symbol = instrument.underlying;
@@ -402,6 +430,7 @@ struct IbkrGateway::Impl : DefaultEWrapper {
             combo->action = std::string(to_string(leg.side));
             combo->exchange = "SMART";
             legs->push_back(combo);
+            plans.push_back({it->second, instrument, leg.side, order.qty * leg.ratio});
         }
         bag.comboLegs = legs;
 
@@ -416,8 +445,10 @@ struct IbkrGateway::Impl : DefaultEWrapper {
                                 : order.limit_price.to_double();
 
         const int ib_id = next_order_id++;
-        live_orders[ib_id] = {order.order_id, false, false};
+        live_orders[ib_id] = {order.order_id, IbkrOrderTracker{}};
         ib_id_by_engine_id[order.order_id] = ib_id;
+        fills.start_order(order.order_id, std::move(plans));
+        std::lock_guard<std::mutex> send_lock(send_mutex);
         client.placeOrder(ib_id, bag, ib_order);
     }
 
@@ -425,7 +456,27 @@ struct IbkrGateway::Impl : DefaultEWrapper {
         std::lock_guard<std::mutex> lock(mutex);
         const auto it = ib_id_by_engine_id.find(order_id);
         if (it == ib_id_by_engine_id.end()) return;
+        std::lock_guard<std::mutex> send_lock(send_mutex);
         client.cancelOrder(it->second, ::OrderCancel());
+    }
+
+    // one tracker action -> at most one listener event
+    void dispatch(IbkrOrderTracker::Action action, int ib_id, const std::string& engine_id,
+                  const std::string& reject_reason) {
+        if (!listener) return;
+        switch (action) {
+            case IbkrOrderTracker::Action::Ack:
+                listener->on_order_ack({engine_id, std::to_string(ib_id), now_ns()});
+                break;
+            case IbkrOrderTracker::Action::CancelAck:
+                listener->on_cancel_ack({engine_id, now_ns()});
+                break;
+            case IbkrOrderTracker::Action::Reject:
+                listener->on_order_reject({engine_id, reject_reason, now_ns()});
+                break;
+            case IbkrOrderTracker::Action::None:
+                break;
+        }
     }
 
     // ---- EWrapper callbacks (reader thread) ---------------------------------
@@ -485,9 +536,11 @@ struct IbkrGateway::Impl : DefaultEWrapper {
             }
             return;
         }
-        if (auto row = snapshot_rows.find(reqId); row != snapshot_rows.end() && price > 0) {
-            if (field == BID) row->second.bid = Money::from_double(price);
-            else if (field == ASK) row->second.ask = Money::from_double(price);
+        if (auto row = snapshot_rows.find(reqId); row != snapshot_rows.end()) {
+            // IB sends -1 for "no quote"; a 0.00 bid is a real quote on far
+            // wings and must stay in the chain
+            if (field == BID && price >= 0) row->second.bid = Money::from_double(price);
+            else if (field == ASK && price > 0) row->second.ask = Money::from_double(price);
         }
     }
 
@@ -529,44 +582,26 @@ struct IbkrGateway::Impl : DefaultEWrapper {
                      const std::string& /*whyHeld*/, double /*mktCapPrice*/) override {
         std::lock_guard<std::mutex> lock(mutex);
         const auto it = live_orders.find(orderId);
-        if (it == live_orders.end() || !listener) return;
-        LiveOrder& order = it->second;
-        if ((status == "Submitted" || status == "PreSubmitted") && !order.acked) {
-            order.acked = true;
-            listener->on_order_ack({order.engine_id, std::to_string(orderId), now_ns()});
-        } else if ((status == "Cancelled" || status == "ApiCancelled") && !order.terminal) {
-            order.terminal = true;
-            listener->on_cancel_ack({order.engine_id, now_ns()});
-        } else if (status == "Inactive" && !order.terminal) {
-            order.terminal = true;
-            listener->on_order_reject({order.engine_id, "inactive at broker", now_ns()});
-        } else if (status == "Filled") {
-            order.terminal = true;  // fills themselves arrive via execDetails
-        }
+        if (it == live_orders.end()) return;
+        dispatch(it->second.tracker.on_status(status), orderId, it->second.engine_id,
+                 "inactive at broker");
     }
 
     void execDetails(int /*reqId*/, const ::Contract& contract,
                      const ::Execution& execution) override {
+        if (contract.secType == "BAG") return;  // the combo-level row duplicates the legs
         std::lock_guard<std::mutex> lock(mutex);
         const auto it = live_orders.find(execution.orderId);
         if (it == live_orders.end() || !listener) return;
 
-        LegFill fill;
-        fill.instrument.underlying = contract.symbol;
-        if (!contract.lastTradeDateOrContractMonth.empty())
-            fill.instrument.expiry = ib_to_iso(contract.lastTradeDateOrContractMonth);
-        if (!contract.right.empty())
-            if (auto right = parse_right(contract.right.substr(0, 1))) fill.instrument.right = *right;
-        if (contract.strike > 0) fill.instrument.strike = Money::from_double(contract.strike);
-        fill.side = execution.side == "BOT" ? Side::BUY : Side::SELL;
-        fill.qty = static_cast<int32_t>(DecimalFunctions::decimalToDouble(execution.shares));
-        fill.price = Money::from_double(execution.price);
+        // an execution implies the order was accepted: ack before any fill
+        dispatch(it->second.tracker.on_execution(), execution.orderId, it->second.engine_id, "");
 
-        FillEvent ev;
-        ev.order_id = it->second.engine_id;
-        ev.legs = {std::move(fill)};
-        ev.ts = now_ns();
-        listener->on_fill(ev);
+        const auto qty = static_cast<int32_t>(DecimalFunctions::decimalToDouble(execution.shares));
+        if (auto event = fills.on_execution(it->second.engine_id, contract.conId,
+                                            execution.execId, qty, execution.price, now_ns())) {
+            listener->on_fill(*event);
+        }
     }
 
     void error(int id, long long /*errorTimeMs*/, int errorCode, const std::string& errorString,
@@ -575,17 +610,14 @@ struct IbkrGateway::Impl : DefaultEWrapper {
             if (listener) listener->on_disconnect(errorString);
             return;
         }
-        if (errorCode >= 2000 && errorCode < 3000) return;  // informational
         std::lock_guard<std::mutex> lock(mutex);
         const auto it = live_orders.find(id);
-        if (it != live_orders.end() && !it->second.terminal) {
-            it->second.terminal = true;
-            if (listener)
-                listener->on_order_reject({it->second.engine_id,
-                                           std::to_string(errorCode) + ": " + errorString,
-                                           now_ns()});
+        if (it != live_orders.end()) {
+            dispatch(it->second.tracker.on_error(errorCode), id, it->second.engine_id,
+                     std::to_string(errorCode) + ": " + errorString);
             return;
         }
+        if (errorCode >= 2000 && errorCode < 3000) return;  // informational
         std::fprintf(stderr, "IbkrGateway: error id=%d code=%d %s\n", id, errorCode,
                      errorString.c_str());
     }

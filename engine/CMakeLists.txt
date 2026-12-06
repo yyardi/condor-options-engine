@@ -60,6 +60,7 @@ add_library(engine_core
   src/positions.cpp
   src/engine.cpp
   src/zmq_edge.cpp
+  src/ibkr_order_flow.cpp
 )
 
 # json and zmq stay an implementation detail: they are used only inside .cpp
@@ -88,6 +89,7 @@ add_executable(engine_tests
   tests/engine_test.cpp
   tests/mock_gateway_test.cpp
   tests/zmq_edge_test.cpp
+  tests/ibkr_order_flow_test.cpp
 )
 # tests assert on serialized payloads, so they parse JSON too; the socket
 # loopback test drives a raw PUSH socket
@@ -115,8 +117,8 @@ if(CONDOR_WITH_IBKR)
       "CONDOR_WITH_IBKR=ON but ${CONDOR_TWS_API_DIR}/client has no sources - run scripts/fetch_tws_api.sh")
   endif()
 
-  # The 10.x client ships protoc-3.12-generated message code; 3.20.3 is the
-  # newest runtime that still accepts it (21.x raised the generated-code floor).
+  # The 10.x client ships protoc-3.12-generated message code; only the 3.12.x
+  # runtime accepts it (3.20 and 21.x both raised the generated-code floor).
   set(protobuf_BUILD_TESTS OFF CACHE BOOL "" FORCE)
   set(protobuf_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
   set(protobuf_INSTALL OFF CACHE BOOL "" FORCE)
