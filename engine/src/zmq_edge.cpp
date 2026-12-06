@@ -10,6 +10,13 @@ namespace {
 
 using nlohmann::json;
 
+// dump() throws on invalid UTF-8; broker strings (reject reasons) pass
+// through verbatim, so replace bad bytes instead of throwing into the
+// engine's event loop.
+std::string dump(const json& j) {
+    return j.dump(-1, ' ', false, json::error_handler_t::replace);
+}
+
 // ---- inbound ------------------------------------------------------------------
 
 template <typename T>
@@ -118,7 +125,7 @@ ZmqMessage serialize(const ExecutionReport& report) {
         {"avg_price", order.avg_price ? json(order.avg_price->to_double()) : json(nullptr)},
         {"reason", report.reason ? json(*report.reason) : json(nullptr)},
     };
-    return {"EXECUTION." + order.strategy_id, j.dump()};
+    return {"EXECUTION." + order.strategy_id, dump(j)};
 }
 
 ZmqMessage serialize(const PositionReport& report) {
@@ -134,7 +141,7 @@ ZmqMessage serialize(const PositionReport& report) {
         {"positions", std::move(rows)},
         {"realized_pnl", to_json(report.realized_pnl)},
     };
-    return {"POSITION." + report.strategy_id, j.dump()};
+    return {"POSITION." + report.strategy_id, dump(j)};
 }
 
 ZmqMessage serialize(const ChainEvent& event) {
@@ -160,7 +167,7 @@ ZmqMessage serialize(const ChainEvent& event) {
         {"iv_rank", to_json(event.iv_rank)},
         {"options", std::move(rows)},
     };
-    return {"CHAIN." + event.underlying, j.dump()};
+    return {"CHAIN." + event.underlying, dump(j)};
 }
 
 ZmqMessage serialize(const TickEvent& event) {
@@ -174,7 +181,7 @@ ZmqMessage serialize(const TickEvent& event) {
         {"ask_size", event.ask_size},
         {"last", to_json(event.last)},
     };
-    return {"TICK." + event.instrument.underlying, j.dump()};
+    return {"TICK." + event.instrument.underlying, dump(j)};
 }
 
 ZmqMessage serialize_heartbeat(std::string_view mode, Timestamp ts) {
@@ -183,7 +190,7 @@ ZmqMessage serialize_heartbeat(std::string_view mode, Timestamp ts) {
         {"ts", ts},
         {"mode", std::string(mode)},
     };
-    return {"HEARTBEAT", j.dump()};
+    return {"HEARTBEAT", dump(j)};
 }
 
 // ---- sockets ------------------------------------------------------------------

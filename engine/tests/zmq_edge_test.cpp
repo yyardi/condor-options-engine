@@ -197,6 +197,19 @@ TEST(ZmqEdgeTest, SerializesExecutionReason) {
     EXPECT_EQ(j.at("reason"), "MAX_LOSS");
 }
 
+TEST(ZmqEdgeTest, SerializeSurvivesInvalidUtf8) {
+    // broker reject reasons pass through verbatim and may not be valid UTF-8;
+    // serialization must never throw into the engine's event loop
+    ExecutionReport report;
+    report.order.strategy_id = "condor";
+    report.order.state = OrderState::REJECTED;
+    report.reason = std::string("bad \xFF byte");
+
+    ZmqMessage msg;
+    EXPECT_NO_THROW(msg = serialize(report));
+    EXPECT_NO_THROW({ const json parsed = json::parse(msg.payload_json); (void)parsed; });
+}
+
 TEST(ZmqEdgeTest, SerializesPosition) {
     PositionReport report;
     report.ts = 42;
