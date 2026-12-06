@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdio>
 #include <fstream>
 #include <stdexcept>
 #include <string>
@@ -195,23 +196,294 @@ TEST(MockGatewayTest, StepWithoutListenerThrows) {
     EXPECT_THROW(gw.step(), std::logic_error);
 }
 
-TEST(MockGatewayTest, SubmitRejectsAtReplayClock) {
+// ---- fill simulation --------------------------------------------------------
+
+Instrument opt(const std::string& expiry, double strike, Right right) {
+    Instrument i;
+    i.underlying = "SPY";
+    i.expiry = expiry;
+    i.right = right;
+    i.strike = Money::from_double(strike);
+    return i;
+}
+
+OrderLeg make_leg(const std::string& expiry, double strike, Right right, Side side,
+                  int32_t ratio = 1) {
+    OrderLeg leg;
+    leg.instrument = opt(expiry, strike, right);
+    leg.side = side;
+    leg.ratio = ratio;
+    return leg;
+}
+
+// SELL P650 / BUY P645 / SELL C675 / BUY C680, strikes present in the chains
+// the tests write below (and in line 1 of the SPY fixture).
+Order condor_order(const std::string& order_id, int32_t qty = 1,
+                   const std::string& expiry = "2025-10-17") {
+    Order order;
+    order.order_id = order_id;
+    order.client_order_id = "condor-001";
+    order.strategy_id = "condor";
+    order.qty = qty;
+    order.legs = {
+        make_leg(expiry, 650.0, Right::PUT, Side::SELL),
+        make_leg(expiry, 645.0, Right::PUT, Side::BUY),
+        make_leg(expiry, 675.0, Right::CALL, Side::SELL),
+        make_leg(expiry, 680.0, Right::CALL, Side::BUY),
+    };
+    return order;
+}
+
+std::string opt_row(double strike, const char* right, double bid, double ask) {
+    char buf[256];
+    std::snprintf(buf, sizeof buf,
+                  R"({"strike": %.4f, "right": "%s", "bid": %.4f, "ask": %.4f, )"
+                  R"("iv": null, "delta": null, "gamma": null, "vega": null, "theta": null})",
+                  strike, right, bid, ask);
+    return buf;
+}
+
+std::string chain_line(long long ts, const std::string& expiry,
+                       const std::vector<std::string>& rows) {
+    std::string line = R"({"v": 1, "ts": )" + std::to_string(ts) +
+                       R"(, "underlying": "SPY", "expiry": ")" + expiry +
+                       R"(", "spot": 663.0, "dte": 4, "iv_rank": null, "options": [)";
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (i) line += ", ";
+        line += rows[i];
+    }
+    return line + "]}\n";
+}
+
+// Every strike condor_order() needs, at the quotes the fill tests assert on.
+std::vector<std::string> condor_rows() {
+    return {
+        opt_row(650.0, "P", 1.31, 1.33),  // mid 1.32
+        opt_row(645.0, "P", 0.87, 0.89),  // mid 0.88
+        opt_row(675.0, "C", 0.39, 0.40),  // mid 0.395
+        opt_row(680.0, "C", 0.08, 0.09),  // mid 0.085
+    };
+}
+
+TEST(MockGatewayTest, SubmitAcksImmediately) {
     RecordingListener listener;
     MockGateway gw(sample_path());
     gw.set_listener(&listener);
     ASSERT_TRUE(gw.connect());
     ASSERT_TRUE(gw.step());
 
+    gw.submit(condor_order("E-1"));
+
+    ASSERT_EQ(listener.acks.size(), 1u);
+    EXPECT_EQ(listener.acks[0].order_id, "E-1");
+    EXPECT_EQ(listener.acks[0].broker_order_id, "MOCK-1");
+    EXPECT_EQ(listener.acks[0].ts, listener.chains.at(0).ts);
+    EXPECT_TRUE(listener.rejects.empty());
+}
+
+TEST(MockGatewayTest, BrokerOrderIdsIncrement) {
+    RecordingListener listener;
+    MockGateway gw(sample_path());
+    gw.set_listener(&listener);
+    ASSERT_TRUE(gw.connect());
+
+    gw.submit(condor_order("E-1"));
+    gw.submit(condor_order("E-2"));
+
+    ASSERT_EQ(listener.acks.size(), 2u);
+    EXPECT_EQ(listener.acks[0].broker_order_id, "MOCK-1");
+    EXPECT_EQ(listener.acks[1].broker_order_id, "MOCK-2");
+}
+
+TEST(MockGatewayTest, SubmitWithoutListenerThrows) {
+    MockGateway gw(sample_path());
+    ASSERT_TRUE(gw.connect());
+    EXPECT_THROW(gw.submit(condor_order("E-1")), std::logic_error);
+}
+
+TEST(MockGatewayTest, FillsAllLegsAtMidOnNextMatchingChain) {
+    std::string path =
+        write_temp("fill_basic.jsonl", chain_line(100, "2025-10-17", condor_rows()));
+
+    RecordingListener listener;
+    MockGateway gw(path);
+    gw.set_listener(&listener);
+    ASSERT_TRUE(gw.connect());
+
+    gw.submit(condor_order("E-1", /*qty=*/2));
+    ASSERT_EQ(listener.acks.size(), 1u);
+    EXPECT_TRUE(listener.fills.empty());  // nothing fills until a chain replays
+
+    ASSERT_TRUE(gw.step());
+    ASSERT_EQ(listener.chains.size(), 1u);
+    ASSERT_EQ(listener.fills.size(), 1u);
+
+    const FillEvent& fill = listener.fills[0];
+    EXPECT_EQ(fill.order_id, "E-1");
+    EXPECT_EQ(fill.ts, 100);
+    ASSERT_EQ(fill.legs.size(), 4u);
+    for (size_t i = 0; i < 4; ++i) {
+        EXPECT_EQ(fill.legs[i].instrument, condor_order("E-1").legs[i].instrument);
+        EXPECT_EQ(fill.legs[i].side, condor_order("E-1").legs[i].side);
+        EXPECT_EQ(fill.legs[i].qty, 2);  // order qty * ratio 1
+    }
+    EXPECT_EQ(fill.legs[0].price, Money::from_double(1.32));
+    EXPECT_EQ(fill.legs[1].price, Money::from_double(0.88));
+    EXPECT_EQ(fill.legs[2].price, Money::from_double(0.395));
+    EXPECT_EQ(fill.legs[3].price, Money::from_double(0.085));
+}
+
+TEST(MockGatewayTest, FillLegQtyScalesWithRatio) {
+    std::string path =
+        write_temp("fill_ratio.jsonl", chain_line(100, "2025-10-17", condor_rows()));
+
+    RecordingListener listener;
+    MockGateway gw(path);
+    gw.set_listener(&listener);
+    ASSERT_TRUE(gw.connect());
+
+    Order order = condor_order("E-1", /*qty=*/3);
+    order.legs[1].ratio = 2;
+    gw.submit(order);
+    ASSERT_TRUE(gw.step());
+
+    ASSERT_EQ(listener.fills.size(), 1u);
+    EXPECT_EQ(listener.fills[0].legs.at(0).qty, 3);
+    EXPECT_EQ(listener.fills[0].legs.at(1).qty, 6);
+}
+
+TEST(MockGatewayTest, FillPriceIsMidOfQuote) {
+    // mid truncates toward zero when bid+ask is an odd number of $0.0001 units
+    std::string path = write_temp(
+        "fill_mid.jsonl",
+        chain_line(100, "2025-10-17",
+                   {opt_row(650.0, "C", 1.08, 1.12), opt_row(655.0, "C", 1.08, 1.1101)}));
+
+    RecordingListener listener;
+    MockGateway gw(path);
+    gw.set_listener(&listener);
+    ASSERT_TRUE(gw.connect());
+
     Order order;
     order.order_id = "E-1";
-    order.client_order_id = "condor-001";
-    order.strategy_id = "condor";
+    order.qty = 1;
+    order.legs = {make_leg("2025-10-17", 650.0, Right::CALL, Side::BUY),
+                  make_leg("2025-10-17", 655.0, Right::CALL, Side::BUY)};
     gw.submit(order);
+    ASSERT_TRUE(gw.step());
 
-    ASSERT_EQ(listener.rejects.size(), 1u);
-    EXPECT_EQ(listener.rejects[0].order_id, "E-1");
-    EXPECT_FALSE(listener.rejects[0].reason.empty());
-    EXPECT_EQ(listener.rejects[0].ts, listener.chains.at(0).ts);
+    ASSERT_EQ(listener.fills.size(), 1u);
+    EXPECT_EQ(listener.fills[0].legs.at(0).price, Money::from_double(1.10));
+    EXPECT_EQ(listener.fills[0].legs.at(1).price, Money{(10800 + 11101) / 2});
+}
+
+TEST(MockGatewayTest, ChainMissingALegFillsNothing) {
+    std::vector<std::string> incomplete = condor_rows();
+    incomplete.pop_back();  // drop the 680 C row
+    std::string path = write_temp("fill_partial_chain.jsonl",
+                                  chain_line(100, "2025-10-17", incomplete) +
+                                      chain_line(200, "2025-10-17", condor_rows()));
+
+    RecordingListener listener;
+    MockGateway gw(path);
+    gw.set_listener(&listener);
+    ASSERT_TRUE(gw.connect());
+
+    gw.submit(condor_order("E-1"));
+    ASSERT_TRUE(gw.step());
+    EXPECT_TRUE(listener.fills.empty());  // no partial fills: all legs or nothing
+
+    ASSERT_TRUE(gw.step());
+    ASSERT_EQ(listener.fills.size(), 1u);
+    EXPECT_EQ(listener.fills[0].ts, 200);
+}
+
+TEST(MockGatewayTest, WrongExpiryChainFillsNothing) {
+    std::string path = write_temp("fill_wrong_expiry.jsonl",
+                                  chain_line(100, "2025-11-21", condor_rows()));
+
+    RecordingListener listener;
+    MockGateway gw(path);
+    gw.set_listener(&listener);
+    ASSERT_TRUE(gw.connect());
+
+    gw.submit(condor_order("E-1", 1, "2025-10-17"));
+    ASSERT_TRUE(gw.step());
+    EXPECT_TRUE(listener.fills.empty());
+}
+
+TEST(MockGatewayTest, OrderFillsOnlyOnce) {
+    std::string path = write_temp("fill_once.jsonl",
+                                  chain_line(100, "2025-10-17", condor_rows()) +
+                                      chain_line(200, "2025-10-17", condor_rows()));
+
+    RecordingListener listener;
+    MockGateway gw(path);
+    gw.set_listener(&listener);
+    ASSERT_TRUE(gw.connect());
+
+    gw.submit(condor_order("E-1"));
+    ASSERT_TRUE(gw.step());
+    ASSERT_TRUE(gw.step());
+    EXPECT_EQ(listener.fills.size(), 1u);
+}
+
+TEST(MockGatewayTest, CancelPendingAcksAndRemoves) {
+    std::string path =
+        write_temp("fill_cancel.jsonl", chain_line(100, "2025-10-17", condor_rows()));
+
+    RecordingListener listener;
+    MockGateway gw(path);
+    gw.set_listener(&listener);
+    ASSERT_TRUE(gw.connect());
+
+    gw.submit(condor_order("E-1"));
+    gw.cancel("E-1");
+
+    ASSERT_EQ(listener.cancel_acks.size(), 1u);
+    EXPECT_EQ(listener.cancel_acks[0].order_id, "E-1");
+    EXPECT_EQ(listener.cancel_acks[0].ts, 0);  // replay clock before any step
+
+    ASSERT_TRUE(gw.step());
+    EXPECT_TRUE(listener.fills.empty());
+}
+
+TEST(MockGatewayTest, CancelUnknownIdDoesNothing) {
+    std::string path =
+        write_temp("fill_cancel_unknown.jsonl", chain_line(100, "2025-10-17", condor_rows()));
+
+    RecordingListener listener;
+    MockGateway gw(path);
+    gw.set_listener(&listener);
+    ASSERT_TRUE(gw.connect());
+
+    gw.cancel("nope");
+    EXPECT_TRUE(listener.cancel_acks.empty());
+
+    // after the fill the order is no longer pending, so a late cancel is ignored
+    gw.submit(condor_order("E-1"));
+    ASSERT_TRUE(gw.step());
+    ASSERT_EQ(listener.fills.size(), 1u);
+    gw.cancel("E-1");
+    EXPECT_TRUE(listener.cancel_acks.empty());
+}
+
+TEST(MockGatewayTest, FillsTwoPendingOrdersInSubmitOrder) {
+    std::string path =
+        write_temp("fill_two.jsonl", chain_line(100, "2025-10-17", condor_rows()));
+
+    RecordingListener listener;
+    MockGateway gw(path);
+    gw.set_listener(&listener);
+    ASSERT_TRUE(gw.connect());
+
+    gw.submit(condor_order("E-1"));
+    gw.submit(condor_order("E-2"));
+    ASSERT_TRUE(gw.step());
+
+    ASSERT_EQ(listener.fills.size(), 2u);
+    EXPECT_EQ(listener.fills[0].order_id, "E-1");
+    EXPECT_EQ(listener.fills[1].order_id, "E-2");
 }
 
 TEST(MockGatewayTest, SubscribeIsRecorded) {

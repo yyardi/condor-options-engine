@@ -21,9 +21,16 @@ public:
     bool connect() override;
     void disconnect() override;
     void subscribe(const std::string& underlying) override;
-    // v1 replays market data only: every submit is rejected via
-    // on_order_reject, stamped with the replay clock (last emitted ts).
+    // Fill simulation: submit acks immediately (broker id "MOCK-<n>", stamped
+    // with the replay clock) and the order becomes pending. The next replayed
+    // CHAIN that quotes every leg (same underlying and expiry, a row at each
+    // leg's strike and right) fills all legs at the quote mid, stamped with
+    // the chain's ts. No partial fills in v1: a chain missing any leg fills
+    // nothing and the order stays pending.
     void submit(const Order& order) override;
+    // Acks and removes a pending order. Unknown ids (never submitted, or
+    // already filled) are ignored: the engine's state machine handles a fill
+    // that wins the race against a cancel.
     void cancel(const std::string& order_id) override;
     void set_listener(GatewayListener* listener) override;
 
@@ -42,6 +49,8 @@ private:
     std::ifstream file_;
     GatewayListener* listener_ = nullptr;
     std::vector<std::string> subscriptions_;
+    std::vector<Order> pending_;  // submitted, acked, not yet filled or cancelled
+    int next_broker_id_ = 1;
     int line_no_ = 0;
     std::int64_t last_ts_ = 0;
 };

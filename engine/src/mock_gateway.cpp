@@ -45,6 +45,35 @@ ChainEvent parse_chain(const nlohmann::json& j) {
     return ev;
 }
 
+// Truncates toward zero when bid + ask is an odd number of $0.0001 units.
+Money mid(const OptionQuote& quote) { return Money{(quote.bid.units + quote.ask.units) / 2}; }
+
+// The quote for one option leg in this chain, if the chain carries it.
+const OptionQuote* find_quote(const ChainEvent& chain, const Instrument& instrument) {
+    if (!instrument.expiry || !instrument.right || !instrument.strike) return nullptr;
+    if (instrument.underlying != chain.underlying || *instrument.expiry != chain.expiry)
+        return nullptr;
+    for (const OptionQuote& q : chain.options) {
+        if (q.strike == *instrument.strike && q.right == *instrument.right) return &q;
+    }
+    return nullptr;
+}
+
+// All legs or nothing: the FillEvent for this order against this chain, if
+// the chain quotes every leg.
+std::optional<FillEvent> fill_against(const Order& order, const ChainEvent& chain) {
+    FillEvent fill;
+    fill.order_id = order.order_id;
+    fill.ts = chain.ts;
+    fill.legs.reserve(order.legs.size());
+    for (const OrderLeg& leg : order.legs) {
+        const OptionQuote* quote = find_quote(chain, leg.instrument);
+        if (!quote) return std::nullopt;
+        fill.legs.push_back({leg.instrument, leg.side, order.qty * leg.ratio, mid(*quote)});
+    }
+    return fill;
+}
+
 }  // namespace
 
 MockGateway::MockGateway(std::string replay_path)
@@ -64,12 +93,20 @@ void MockGateway::subscribe(const std::string& underlying) {
 
 void MockGateway::submit(const Order& order) {
     if (!listener_) throw std::logic_error("MockGateway: no listener set");
-    listener_->on_order_reject(
-        {order.order_id, "MockGateway does not simulate fills yet", last_ts_});
+    pending_.push_back(order);
+    listener_->on_order_ack(
+        {order.order_id, "MOCK-" + std::to_string(next_broker_id_++), last_ts_});
 }
 
-void MockGateway::cancel(const std::string&) {
-    // nothing to cancel: every order was rejected at submit
+void MockGateway::cancel(const std::string& order_id) {
+    for (auto it = pending_.begin(); it != pending_.end(); ++it) {
+        if (it->order_id != order_id) continue;
+        pending_.erase(it);
+        if (!listener_) throw std::logic_error("MockGateway: no listener set");
+        listener_->on_cancel_ack({order_id, last_ts_});
+        return;
+    }
+    // unknown id: already filled, cancelled, or never submitted — ignore
 }
 
 void MockGateway::set_listener(GatewayListener* listener) { listener_ = listener; }
@@ -92,6 +129,15 @@ bool MockGateway::step() {
         }
         last_ts_ = ev.ts;
         listener_->on_chain(ev);
+        // Fill every pending order this chain fully quotes, in submit order.
+        for (auto it = pending_.begin(); it != pending_.end();) {
+            if (auto fill = fill_against(*it, ev)) {
+                it = pending_.erase(it);
+                listener_->on_fill(*fill);
+            } else {
+                ++it;
+            }
+        }
         return true;
     }
     return false;
