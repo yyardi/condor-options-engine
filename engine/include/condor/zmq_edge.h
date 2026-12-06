@@ -1,5 +1,7 @@
 #pragma once
 
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -49,5 +51,47 @@ ZmqMessage serialize(const PositionReport& report);   // "POSITION.<strategy_id>
 ZmqMessage serialize(const ChainEvent& event);        // "CHAIN.<underlying>"
 ZmqMessage serialize(const TickEvent& event);         // "TICK.<underlying>"
 ZmqMessage serialize_heartbeat(std::string_view mode, Timestamp ts);  // "HEARTBEAT"
+
+// Binds the PUB socket (interface.md section 3.1, port 5555) and publishes
+// everything the engine emits, two frames per message. Not thread safe: call
+// it from one thread (the engine's EngineListener callbacks already all run
+// on the event loop thread). zmq stays out of this header via pimpl.
+class ZmqPublisher : public EngineListener {
+public:
+    explicit ZmqPublisher(const std::string& endpoint = "tcp://127.0.0.1:5555");
+    ~ZmqPublisher() override;
+    ZmqPublisher(const ZmqPublisher&) = delete;
+    ZmqPublisher& operator=(const ZmqPublisher&) = delete;
+
+    void on_execution(const ExecutionReport& report) override;
+    void on_position(const PositionReport& report) override;
+    void on_chain(const ChainEvent& event) override;
+    void on_tick(const TickEvent& event) override;
+    // Called by the engine owner every second (interface.md section 3.3).
+    void heartbeat(std::string_view mode, Timestamp ts);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// Binds the PULL socket (interface.md section 3.1, port 5556) and hands back
+// one parsed command per poll() call. Not thread safe.
+class ZmqCommandPull {
+public:
+    explicit ZmqCommandPull(const std::string& endpoint = "tcp://127.0.0.1:5556");
+    ~ZmqCommandPull();
+    ZmqCommandPull(const ZmqCommandPull&) = delete;
+    ZmqCommandPull& operator=(const ZmqCommandPull&) = delete;
+
+    // Waits up to timeout_ms for a message (0 = don't wait). nullopt when
+    // nothing arrived; a message with the wrong frame count or a bad payload
+    // comes back as CommandError, never a throw.
+    std::optional<ParsedCommand> poll(int timeout_ms = 0);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 }  // namespace condor

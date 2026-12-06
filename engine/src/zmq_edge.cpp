@@ -3,6 +3,7 @@
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <stdexcept>
+#include <zmq.hpp>
 
 namespace condor {
 namespace {
@@ -183,6 +184,81 @@ ZmqMessage serialize_heartbeat(std::string_view mode, Timestamp ts) {
         {"mode", std::string(mode)},
     };
     return {"HEARTBEAT", j.dump()};
+}
+
+// ---- sockets ------------------------------------------------------------------
+
+namespace {
+
+struct BoundSocket {
+    zmq::context_t context;
+    zmq::socket_t socket;
+
+    BoundSocket(zmq::socket_type type, const std::string& endpoint)
+        : context(1), socket(context, type) {
+        socket.set(zmq::sockopt::linger, 0);  // never block teardown on unsent data
+        socket.bind(endpoint);
+    }
+};
+
+}  // namespace
+
+struct ZmqPublisher::Impl : BoundSocket {
+    explicit Impl(const std::string& endpoint) : BoundSocket(zmq::socket_type::pub, endpoint) {}
+
+    void send(const ZmqMessage& message) {
+        socket.send(zmq::buffer(message.topic), zmq::send_flags::sndmore);
+        socket.send(zmq::buffer(message.payload_json), zmq::send_flags::none);
+    }
+};
+
+ZmqPublisher::ZmqPublisher(const std::string& endpoint) : impl_(std::make_unique<Impl>(endpoint)) {}
+ZmqPublisher::~ZmqPublisher() = default;
+
+void ZmqPublisher::on_execution(const ExecutionReport& report) { impl_->send(serialize(report)); }
+void ZmqPublisher::on_position(const PositionReport& report) { impl_->send(serialize(report)); }
+void ZmqPublisher::on_chain(const ChainEvent& event) { impl_->send(serialize(event)); }
+void ZmqPublisher::on_tick(const TickEvent& event) { impl_->send(serialize(event)); }
+void ZmqPublisher::heartbeat(std::string_view mode, Timestamp ts) {
+    impl_->send(serialize_heartbeat(mode, ts));
+}
+
+struct ZmqCommandPull::Impl : BoundSocket {
+    explicit Impl(const std::string& endpoint) : BoundSocket(zmq::socket_type::pull, endpoint) {}
+};
+
+ZmqCommandPull::ZmqCommandPull(const std::string& endpoint)
+    : impl_(std::make_unique<Impl>(endpoint)) {}
+ZmqCommandPull::~ZmqCommandPull() = default;
+
+std::optional<ParsedCommand> ZmqCommandPull::poll(int timeout_ms) {
+    zmq::socket_t& socket = impl_->socket;
+    socket.set(zmq::sockopt::rcvtimeo, timeout_ms);
+
+    zmq::message_t topic;
+    if (!socket.recv(topic, zmq::recv_flags::none)) return std::nullopt;  // timed out
+    if (!topic.more()) {
+        return ParsedCommand{
+            CommandError{topic.to_string() + ": message had 1 frame, expected 2"}};
+    }
+
+    // the rest of a multipart message is already queued, so these never block
+    zmq::message_t payload;
+    if (!socket.recv(payload, zmq::recv_flags::none)) {
+        return ParsedCommand{CommandError{topic.to_string() + ": payload frame missing"}};
+    }
+    bool had_extra_frames = false;
+    zmq::message_t sink;
+    for (bool more = payload.more(); more; more = sink.more()) {
+        had_extra_frames = true;
+        if (!socket.recv(sink, zmq::recv_flags::none)) break;
+    }
+    if (had_extra_frames) {
+        return ParsedCommand{
+            CommandError{topic.to_string() + ": message had more than 2 frames"}};
+    }
+
+    return parse_command(topic.to_string(), payload.to_string());
 }
 
 }  // namespace condor

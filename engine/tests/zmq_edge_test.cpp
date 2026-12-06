@@ -6,6 +6,7 @@
 #include <string>
 #include <string_view>
 #include <variant>
+#include <zmq.hpp>
 
 namespace condor {
 namespace {
@@ -348,6 +349,72 @@ TEST(ZmqEdgeTest, CreateOrderSurvivesSerializeParse) {
 
     auto cmd = expect_parsed<CreateOrderCommand>("CREATE_ORDER", payload.dump());
     EXPECT_EQ(cmd.order, expected);
+}
+
+// ---- sockets: PUSH/PULL is deterministic (PUSH queues on connect), so this
+// ---- loopback test can't drop messages the way PUB/SUB slow-joiners do.
+
+TEST(ZmqEdgeTest, PullReceivesPushedCommand) {
+    ZmqCommandPull pull("tcp://127.0.0.1:5599");
+    zmq::context_t ctx;
+    zmq::socket_t push(ctx, zmq::socket_type::push);
+    push.connect("tcp://127.0.0.1:5599");
+
+    const std::string topic = "CANCEL";
+    const std::string payload =
+        R"({ "v": 1, "ts": 0, "strategy_id": "condor", "client_order_id": "condor-001" })";
+    ASSERT_TRUE(push.send(zmq::buffer(topic), zmq::send_flags::sndmore).has_value());
+    ASSERT_TRUE(push.send(zmq::buffer(payload), zmq::send_flags::none).has_value());
+
+    auto cmd = pull.poll(2000);
+    ASSERT_TRUE(cmd.has_value());
+    auto* cancel = std::get_if<CancelOrderCommand>(&*cmd);
+    ASSERT_NE(cancel, nullptr);
+    EXPECT_EQ(cancel->client_order_id, "condor-001");
+    EXPECT_EQ(cancel->strategy_id, "condor");
+}
+
+TEST(ZmqEdgeTest, PollReturnsNulloptWhenIdle) {
+    ZmqCommandPull pull("tcp://127.0.0.1:5598");
+    EXPECT_FALSE(pull.poll(0).has_value());
+}
+
+TEST(ZmqEdgeTest, SingleFrameMessageIsCommandError) {
+    ZmqCommandPull pull("tcp://127.0.0.1:5597");
+    zmq::context_t ctx;
+    zmq::socket_t push(ctx, zmq::socket_type::push);
+    push.connect("tcp://127.0.0.1:5597");
+    ASSERT_TRUE(push.send(zmq::buffer(std::string("CANCEL")), zmq::send_flags::none).has_value());
+
+    auto cmd = pull.poll(2000);
+    ASSERT_TRUE(cmd.has_value());
+    EXPECT_NE(std::get_if<CommandError>(&*cmd), nullptr);
+}
+
+TEST(ZmqEdgeTest, PublisherSendsTwoFrameMessages) {
+    // SUB connects before PUB sends; one retry loop absorbs the slow-joiner
+    // handshake without making the test timing-sensitive.
+    ZmqPublisher pub("tcp://127.0.0.1:5596");
+    zmq::context_t ctx;
+    zmq::socket_t sub(ctx, zmq::socket_type::sub);
+    sub.set(zmq::sockopt::subscribe, "");
+    sub.set(zmq::sockopt::rcvtimeo, 100);
+    sub.connect("tcp://127.0.0.1:5596");
+
+    zmq::message_t topic;
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        pub.heartbeat("PAPER", 77);
+        if (sub.recv(topic, zmq::recv_flags::none).has_value()) break;
+    }
+    ASSERT_GT(topic.size(), 0u) << "subscriber never received a message";
+    ASSERT_TRUE(topic.more());
+    zmq::message_t payload;
+    ASSERT_TRUE(sub.recv(payload, zmq::recv_flags::none).has_value());
+
+    EXPECT_EQ(topic.to_string(), "HEARTBEAT");
+    json j = json::parse(payload.to_string());
+    EXPECT_EQ(j.at("mode"), "PAPER");
+    EXPECT_EQ(j.at("ts"), 77);
 }
 
 }  // namespace
