@@ -344,6 +344,8 @@ TEST(MockGatewayTest, FillLegQtyScalesWithRatio) {
 
     Order order = condor_order("E-1", /*qty=*/3);
     order.legs[1].ratio = 2;
+    order.price_type = PriceType::DEBIT;      // doubling the long put makes this
+    order.limit_price = Money::from_double(1.00);  // a net debit (~0.13 per unit)
     gw.submit(order);
     ASSERT_TRUE(gw.step());
 
@@ -367,6 +369,8 @@ TEST(MockGatewayTest, FillPriceIsMidOfQuote) {
     Order order;
     order.order_id = "E-1";
     order.qty = 1;
+    order.price_type = PriceType::DEBIT;
+    order.limit_price = Money::from_double(3.00);  // net mid debit ~2.195, so it fills
     order.legs = {make_leg("2025-10-17", 650.0, Right::CALL, Side::BUY),
                   make_leg("2025-10-17", 655.0, Right::CALL, Side::BUY)};
     gw.submit(order);
@@ -466,6 +470,78 @@ TEST(MockGatewayTest, CancelUnknownIdDoesNothing) {
     ASSERT_EQ(listener.fills.size(), 1u);
     gw.cancel("E-1");
     EXPECT_TRUE(listener.cancel_acks.empty());
+}
+
+// net mid credit of condor_order() at condor_rows() quotes:
+// 1.32 - 0.88 + 0.395 - 0.085 = 0.75 per unit
+TEST(MockGatewayTest, CreditOrderBelowLimitMidStaysPending) {
+    std::string path =
+        write_temp("fill_limit_credit.jsonl", chain_line(100, "2025-10-17", condor_rows()));
+
+    RecordingListener listener;
+    MockGateway gw(path);
+    gw.set_listener(&listener);
+    ASSERT_TRUE(gw.connect());
+
+    Order order = condor_order("E-1");
+    order.price_type = PriceType::CREDIT;
+    order.limit_price = Money::from_double(1.00);  // asks for more credit than mid gives
+    gw.submit(order);
+    ASSERT_TRUE(gw.step());
+
+    EXPECT_TRUE(listener.fills.empty());  // a limit order never fills through its limit
+}
+
+TEST(MockGatewayTest, CreditOrderFillsWhenMidMeetsLimit) {
+    std::string path =
+        write_temp("fill_limit_credit_ok.jsonl", chain_line(100, "2025-10-17", condor_rows()));
+
+    RecordingListener listener;
+    MockGateway gw(path);
+    gw.set_listener(&listener);
+    ASSERT_TRUE(gw.connect());
+
+    Order order = condor_order("E-1");
+    order.price_type = PriceType::CREDIT;
+    order.limit_price = Money::from_double(0.75);  // exactly the net mid credit
+    gw.submit(order);
+    ASSERT_TRUE(gw.step());
+
+    EXPECT_EQ(listener.fills.size(), 1u);
+}
+
+TEST(MockGatewayTest, DebitOrderFillsOnlyAtOrBelowLimit) {
+    // reversed condor: BUY 650P / SELL 645P / BUY 675C / SELL 680C costs 0.75 at mid
+    auto reversed = [] {
+        Order order = condor_order("E-1");
+        for (OrderLeg& leg : order.legs)
+            leg.side = leg.side == Side::SELL ? Side::BUY : Side::SELL;
+        order.price_type = PriceType::DEBIT;
+        return order;
+    };
+
+    std::string path =
+        write_temp("fill_limit_debit.jsonl", chain_line(100, "2025-10-17", condor_rows()));
+
+    RecordingListener too_cheap;
+    MockGateway gw1(path);
+    gw1.set_listener(&too_cheap);
+    ASSERT_TRUE(gw1.connect());
+    Order order = reversed();
+    order.limit_price = Money::from_double(0.50);  // won't pay the 0.75 mid
+    gw1.submit(order);
+    ASSERT_TRUE(gw1.step());
+    EXPECT_TRUE(too_cheap.fills.empty());
+
+    RecordingListener pays_mid;
+    MockGateway gw2(path);
+    gw2.set_listener(&pays_mid);
+    ASSERT_TRUE(gw2.connect());
+    Order ok = reversed();
+    ok.limit_price = Money::from_double(0.75);
+    gw2.submit(ok);
+    ASSERT_TRUE(gw2.step());
+    EXPECT_EQ(pays_mid.fills.size(), 1u);
 }
 
 TEST(MockGatewayTest, FillsTwoPendingOrdersInSubmitOrder) {

@@ -25,8 +25,10 @@ public:
     // with the replay clock) and the order becomes pending. The next replayed
     // CHAIN that quotes every leg (same underlying and expiry, a row at each
     // leg's strike and right) fills all legs at the quote mid, stamped with
-    // the chain's ts. No partial fills in v1: a chain missing any leg fills
-    // nothing and the order stays pending.
+    // the chain's ts - but only if the net mid respects the limit (at least
+    // limit_price collected for CREDIT, at most limit_price paid for DEBIT);
+    // otherwise the order stays pending for a better chain. No partial fills
+    // in v1: a chain missing any leg fills nothing.
     void submit(const Order& order) override;
     // Acks and removes a pending order. Unknown ids (never submitted, or
     // already filled) are ignored: the engine's state machine handles a fill

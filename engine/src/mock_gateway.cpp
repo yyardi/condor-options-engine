@@ -60,17 +60,26 @@ const OptionQuote* find_quote(const ChainEvent& chain, const Instrument& instrum
 }
 
 // All legs or nothing: the FillEvent for this order against this chain, if
-// the chain quotes every leg.
+// the chain quotes every leg AND the net mid respects the order's limit
+// (a limit order never fills through its limit: a CREDIT order must collect
+// at least limit_price per unit, a DEBIT order must pay at most limit_price).
 std::optional<FillEvent> fill_against(const Order& order, const ChainEvent& chain) {
     FillEvent fill;
     fill.order_id = order.order_id;
     fill.ts = chain.ts;
     fill.legs.reserve(order.legs.size());
+    std::int64_t net_credit = 0;  // per unit, in Money units: sells minus buys
     for (const OrderLeg& leg : order.legs) {
         const OptionQuote* quote = find_quote(chain, leg.instrument);
         if (!quote) return std::nullopt;
-        fill.legs.push_back({leg.instrument, leg.side, order.qty * leg.ratio, mid(*quote)});
+        const Money price = mid(*quote);
+        net_credit += (leg.side == Side::SELL ? 1 : -1) * price.units * leg.ratio;
+        fill.legs.push_back({leg.instrument, leg.side, order.qty * leg.ratio, price});
     }
+    const bool limit_met = order.price_type == PriceType::CREDIT
+                               ? net_credit >= order.limit_price.units
+                               : -net_credit <= order.limit_price.units;
+    if (!limit_met) return std::nullopt;
     return fill;
 }
 
