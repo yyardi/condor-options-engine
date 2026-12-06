@@ -30,6 +30,7 @@ add_library(engine_core
   src/order_book.cpp
   src/positions.cpp
   src/engine.cpp
+  src/zmq_edge.cpp
 )
 
 # json stays an implementation detail: it is used only inside .cpp files,
@@ -57,8 +58,11 @@ add_executable(engine_tests
   tests/positions_test.cpp
   tests/engine_test.cpp
   tests/mock_gateway_test.cpp
+  tests/zmq_edge_test.cpp
 )
-target_link_libraries(engine_tests PRIVATE engine_core GTest::gtest_main)
+# tests assert on serialized payloads, so they parse JSON too
+target_link_libraries(engine_tests PRIVATE engine_core GTest::gtest_main
+                      nlohmann_json::nlohmann_json)
 target_compile_options(engine_tests PRIVATE ${CONDOR_WARNINGS})
 target_compile_definitions(engine_tests PRIVATE
   CONDOR_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
