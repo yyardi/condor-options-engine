@@ -143,6 +143,7 @@ if(CONDOR_WITH_IBKR)
   target_compile_options(twsapi_client PRIVATE -w)
 
   target_sources(engine_core PRIVATE src/ibkr_gateway.cpp)
+  target_compile_definitions(engine PRIVATE CONDOR_WITH_IBKR)
   target_link_libraries(engine_core PRIVATE twsapi_client)
   target_sources(engine_tests PRIVATE tests/ibkr_gateway_test.cpp)
   target_link_libraries(engine_tests PRIVATE twsapi_client)
