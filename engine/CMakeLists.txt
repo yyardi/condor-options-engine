@@ -18,6 +18,35 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(googletest nlohmann_json)
 
+# ZeroMQ: libzmq (the C library) and cppzmq (header-only C++ wrapper). Like
+# nlohmann_json, both stay an implementation detail of src/zmq_edge.cpp and
+# never appear in public headers.
+set(ZMQ_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(WITH_PERF_TOOL OFF CACHE BOOL "" FORCE)
+set(WITH_DOCS OFF CACHE BOOL "" FORCE)
+set(BUILD_SHARED OFF CACHE BOOL "" FORCE)
+set(BUILD_STATIC ON CACHE BOOL "" FORCE)
+set(CPPZMQ_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(
+  libzmq
+  URL https://github.com/zeromq/libzmq/releases/download/v4.3.5/zeromq-4.3.5.tar.gz
+)
+FetchContent_Declare(
+  cppzmq
+  URL https://github.com/zeromq/cppzmq/archive/refs/tags/v4.10.0.tar.gz
+)
+# libzmq 4.3.5 declares a cmake_minimum_required older than CMake 4 accepts
+set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+FetchContent_MakeAvailable(libzmq cppzmq)
+unset(CMAKE_POLICY_VERSION_MINIMUM)
+
+# zmq headers are third-party: compile them as system headers so our
+# -Werror warning set applies to our code only
+foreach(zmq_target libzmq-static cppzmq-static)
+  set_target_properties(${zmq_target} PROPERTIES INTERFACE_SYSTEM_INCLUDE_DIRECTORIES
+    $<TARGET_PROPERTY:${zmq_target},INTERFACE_INCLUDE_DIRECTORIES>)
+endforeach()
+
 set(CONDOR_WARNINGS -Wall -Wextra -Wpedantic -Werror)
 
 add_library(engine_core
@@ -30,11 +59,12 @@ add_library(engine_core
   src/order_book.cpp
   src/positions.cpp
   src/engine.cpp
+  src/zmq_edge.cpp
 )
 
-# json stays an implementation detail: it is used only inside .cpp files,
-# never in public headers
-target_link_libraries(engine_core PRIVATE nlohmann_json::nlohmann_json)
+# json and zmq stay an implementation detail: they are used only inside .cpp
+# files, never in public headers
+target_link_libraries(engine_core PRIVATE nlohmann_json::nlohmann_json cppzmq-static)
 
 target_include_directories(engine_core PUBLIC include)
 target_compile_options(engine_core PRIVATE ${CONDOR_WARNINGS})
@@ -57,8 +87,12 @@ add_executable(engine_tests
   tests/positions_test.cpp
   tests/engine_test.cpp
   tests/mock_gateway_test.cpp
+  tests/zmq_edge_test.cpp
 )
-target_link_libraries(engine_tests PRIVATE engine_core GTest::gtest_main)
+# tests assert on serialized payloads, so they parse JSON too; the socket
+# loopback test drives a raw PUSH socket
+target_link_libraries(engine_tests PRIVATE engine_core GTest::gtest_main
+                      nlohmann_json::nlohmann_json cppzmq-static)
 target_compile_options(engine_tests PRIVATE ${CONDOR_WARNINGS})
 target_compile_definitions(engine_tests PRIVATE
   CONDOR_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
