@@ -146,6 +146,8 @@ public:
     // Read these only from the event loop thread, or after run() has returned.
     const OrderBook& orders() const { return orders_; }
     const PositionBook& positions() const { return positions_; }
+    // Ids of orders sent to the gateway that are not finished yet.
+    const std::vector<std::string>& working() const { return working_; }
     bool kill_switch() const { return kill_switch_; }
     // Events that were refused: unknown order, illegal transition, bad fill.
     int error_count() const { return error_count_; }

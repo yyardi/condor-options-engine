@@ -1,5 +1,6 @@
 #include "condor/engine.h"
 #include "condor/mock_gateway.h"
+#include "condor/replay.h"
 #include "condor/version.h"
 #include "condor/zmq_edge.h"
 #ifdef CONDOR_WITH_IBKR
@@ -26,6 +27,7 @@ struct Options {
     std::string replay_path;
     bool ibkr = false;
     int ibkr_port = 7497;
+    int ibkr_dte = 45;
     int delay_ms = 50;
     bool wait_for_strategy = true;
     double equity = 100000.0;
@@ -36,7 +38,7 @@ struct Options {
 int usage() {
     std::cerr << "condor engine " << version() << "\n"
               << "  engine --replay <file.jsonl> [--delay-ms 50] [--no-wait]\n"
-              << "  engine --ibkr [--port 7497]\n"
+              << "  engine --ibkr [--port 7497] [--dte 45]\n"
               << "  common: [--equity 100000] [--pub tcp://127.0.0.1:5555] "
                  "[--cmd tcp://127.0.0.1:5556]\n";
     return 2;
@@ -51,6 +53,7 @@ bool parse_args(int argc, char** argv, Options& opt) {
         else if (!has_value) return false;
         else if (arg == "--replay") opt.replay_path = argv[++i];
         else if (arg == "--port") opt.ibkr_port = std::stoi(argv[++i]);
+        else if (arg == "--dte") opt.ibkr_dte = std::stoi(argv[++i]);
         else if (arg == "--delay-ms") opt.delay_ms = std::stoi(argv[++i]);
         else if (arg == "--equity") opt.equity = std::stod(argv[++i]);
         else if (arg == "--pub") opt.pub_addr = argv[++i];
@@ -127,10 +130,10 @@ int run_replay(const Options& opt) {
         node.pump(100);
     }
 
+    ReplayDriver driver(gateway, node.engine, opt.replay_path);
     int chains = 0;
-    while (!g_stop && gateway.step()) {
+    while (!g_stop && driver.step()) {
         ++chains;
-        node.engine.run_until_idle();
         node.pub.heartbeat("BACKTEST", wall_clock());
         node.pump(opt.delay_ms);
     }
@@ -147,6 +150,13 @@ int run_ibkr(const Options& opt) {
 
     IbkrConfig ibkr;
     ibkr.port = opt.ibkr_port;
+    // One expiry near the strategy's entry window, $5 strikes out to about
+    // 14% either side of the price, which leaves room for a $10 wing below a
+    // 16 delta put. That is 80 contracts, under TWS's limit of 100 market
+    // data lines.
+    ibkr.target_dte = opt.ibkr_dte;
+    ibkr.strike_step = 5;
+    ibkr.strikes_each_side = 20;
     IbkrGateway gateway(ibkr);
     SystemClock clock;
     EngineConfig config;

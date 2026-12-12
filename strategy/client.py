@@ -22,21 +22,57 @@ behaves exactly like the single-position version.
 """
 
 
+# Named parameter sets for CondorStrategy(**PRESETS[name]).
+#   spec      the constructor defaults: the original project spec
+#   standard  the common managed-condor setup: enter near 45 days, 16 delta
+#             shorts, $5 wings, take 50% of the credit, out by 21 days
+#   skewed_condor  an iron condor that is not symmetric: 16 delta put,
+#             5 delta call, $10 wings, same entry window and exits as standard
+#             but with no stop and no IV rank filter. The index drifts up, so
+#             the call sits further from the price than the put
+#   put_spread  skewed_condor without the call side at all
+# docs/strategy_research.md has the numbers behind the last two.
+PRESETS = {
+    "spec": {},
+    "standard": {
+        "min_iv_rank": 0.3, "wing_width": 5.0, "min_dte": 38, "max_dte": 52,
+        "time_exit_dte": 21, "max_short_delta": 1.0, "max_positions": 3,
+    },
+    "skewed_condor": {
+        "call_delta": 0.05, "wing_width": 10.0, "min_dte": 38, "max_dte": 52,
+        "time_exit_dte": 21, "stop_loss": None, "max_short_delta": 1.0,
+        "min_iv_rank": 0.0, "require_iv_rank": False, "max_positions": 3,
+    },
+    "put_spread": {
+        "put_only": True, "wing_width": 10.0, "min_dte": 38, "max_dte": 52,
+        "time_exit_dte": 21, "stop_loss": None, "max_short_delta": 1.0,
+        "min_iv_rank": 0.0, "require_iv_rank": False, "max_positions": 3,
+    },
+}
+
+
 class CondorStrategy:
 
     def __init__(self, strategy_id="condor", underlying="SPY",
                  min_iv_rank=0.5, short_delta=0.16, wing_width=2.0,
                  min_dte=25, max_dte=45, close_dte=1, max_short_delta=0.30,
                  enter_on_falling_rank=False, max_positions=1, time_exit_dte=None,
-                 call_delta=None, put_only=False, qty=1):
+                 call_delta=None, put_only=False, qty=1, require_iv_rank=True,
+                 profit_target=0.5, stop_loss=2.0, risk_per_trade=None):
         self.strategy_id = strategy_id
         self.underlying = underlying
         self.min_iv_rank = min_iv_rank
+        # a live chain has no iv_rank (it needs a year of history); False lets
+        # the strategy enter without one
+        self.require_iv_rank = require_iv_rank
         self.short_delta = short_delta
         self.wing_width = wing_width
         self.min_dte = min_dte
         self.max_dte = max_dte
         self.close_dte = close_dte
+        # exits as a fraction / multiple of the entry credit; None turns one off
+        self.profit_target = profit_target
+        self.stop_loss = stop_loss
         self.max_short_delta = max_short_delta
         self.enter_on_falling_rank = enter_on_falling_rank
         self.max_positions = max_positions
@@ -44,6 +80,9 @@ class CondorStrategy:
         self.call_delta = short_delta if call_delta is None else call_delta  # skew: calls can sit further out
         self.put_only = put_only  # bull put spread instead of a condor
         self.qty = qty
+        # dollars one position may lose at worst. When set, each entry trades
+        # as many contracts as fit under it (at least one) and qty is ignored
+        self.risk_per_trade = risk_per_trade
 
         self.positions = {}        # expiry -> position dict, once an entry is FILLED
         self.pending = {}          # client_order_id -> {"kind": "open"/"close", "order": ..., "expiry": ..., "reason": ...}
@@ -89,13 +128,13 @@ class CondorStrategy:
             "ratio": 1,
         }
 
-    def _order(self, ts, legs, limit_price, price_type):
+    def _order(self, ts, legs, limit_price, price_type, qty):
         cid = self._next_id()
         return {
             "v": 1, "ts": ts, "strategy_id": self.strategy_id,
             "client_order_id": cid,
             "type": "LIMIT", "tif": "DAY",
-            "qty": self.qty,
+            "qty": qty,
             "limit_price": round(limit_price, 2),
             "price_type": price_type,
             "legs": legs,
@@ -142,7 +181,11 @@ class CondorStrategy:
     def _try_enter(self, chain):
         if len(self.positions) + sum(1 for p in self.pending.values() if p["kind"] == "open") >= self.max_positions:
             return None
-        if chain["iv_rank"] is None or chain["iv_rank"] < self.min_iv_rank:
+        rank = chain["iv_rank"]
+        if rank is None:
+            if self.require_iv_rank:
+                return None
+        elif rank < self.min_iv_rank:
             return None
         if self.enter_on_falling_rank and not self._rank_is_falling():
             return None
@@ -167,7 +210,11 @@ class CondorStrategy:
                 self._leg(exp, "C", sc["strike"], "SELL"),
                 self._leg(exp, "C", lc["strike"], "BUY"),
             ]
-        order = self._order(chain["ts"], legs, credit, "CREDIT")
+        qty = self.qty
+        if self.risk_per_trade is not None:
+            worst_loss = (self.wing_width - credit) * 100  # per contract; only one side can lose
+            qty = max(1, int(self.risk_per_trade // worst_loss))
+        order = self._order(chain["ts"], legs, credit, "CREDIT", qty)
         self.pending[order["client_order_id"]] = {"kind": "open", "order": order, "expiry": exp, "reason": None}
         return order
 
@@ -221,9 +268,9 @@ class CondorStrategy:
         cost = self.cost_to_close(chain, pos)
         if cost is None:
             return None
-        if cost <= 0.5 * pos["credit"]:
+        if self.profit_target is not None and cost <= (1.0 - self.profit_target) * pos["credit"]:
             reason = "profit_target"
-        elif cost >= 2.0 * pos["credit"]:
+        elif self.stop_loss is not None and cost >= self.stop_loss * pos["credit"]:
             reason = "stop_loss"
         elif self._short_delta_breached(chain, pos):
             reason = "delta_breach"
@@ -243,7 +290,7 @@ class CondorStrategy:
                 self._leg(exp, "C", pos["short_call"], "BUY"),
                 self._leg(exp, "C", pos["long_call"], "SELL"),
             ]
-        order = self._order(chain["ts"], legs, max(cost, 0.01), "DEBIT")
+        order = self._order(chain["ts"], legs, max(cost, 0.01), "DEBIT", pos["qty"])
         self.pending[order["client_order_id"]] = {"kind": "close", "order": order, "expiry": exp, "reason": reason}
         return order
 
@@ -282,6 +329,7 @@ class CondorStrategy:
                     "short_call": legs[2]["instrument"]["strike"] if len(legs) == 4 else None,
                     "long_call": legs[3]["instrument"]["strike"] if len(legs) == 4 else None,
                     "credit": msg["avg_price"],
+                    "qty": o["qty"],
                     "opened_ts": msg["ts"],
                 }
             else:
@@ -289,7 +337,7 @@ class CondorStrategy:
                 self.closed.append({
                     **pos,
                     "debit": msg["avg_price"],
-                    "pnl": (pos["credit"] - msg["avg_price"]) * 100 * self.qty,
+                    "pnl": (pos["credit"] - msg["avg_price"]) * 100 * pos["qty"],
                     "closed_ts": msg["ts"],
                     "reason": p["reason"],
                 })

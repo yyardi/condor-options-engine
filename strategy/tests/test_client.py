@@ -322,3 +322,69 @@ def test_year_replay_trades_and_stays_defined_risk():
     assert s.position is None, "every position should be closed by end of year"
     for t in s.closed:
         assert t["reason"] in ("profit_target", "stop_loss", "delta_breach", "time_exit", "expiry")
+
+
+def test_standard_preset_builds_and_differs_from_spec():
+    from strategy.client import PRESETS
+    spec = CondorStrategy(**PRESETS["spec"])
+    std = CondorStrategy(**PRESETS["standard"])
+    assert (spec.wing_width, spec.time_exit_dte, spec.max_short_delta) == (2.0, None, 0.30)
+    assert (std.wing_width, std.time_exit_dte, std.min_dte, std.max_dte) == (5.0, 21, 38, 52)
+    assert std.max_short_delta == 1.0  # delta exit off: no |delta| reaches it before the stop
+
+
+def test_missing_iv_rank_blocks_entry_unless_allowed():
+    chain = make_chain(iv_rank=None)
+    assert CondorStrategy().on_chain(chain) == []
+    orders = CondorStrategy(require_iv_rank=False).on_chain(chain)
+    assert len(orders) == 1 and orders[0]["price_type"] == "CREDIT"
+    # a rank that is present still has to clear the threshold
+    assert CondorStrategy(require_iv_rank=False).on_chain(make_chain(iv_rank=0.1)) == []
+
+
+def test_put_spread_preset_sends_two_put_legs_without_iv_rank():
+    from strategy.client import PRESETS
+    s = CondorStrategy(**PRESETS["put_spread"])
+    orders = s.on_chain(make_chain(dte=45, iv_rank=None))
+    assert len(orders) == 1
+    legs = orders[0]["legs"]
+    assert [l["instrument"]["right"] for l in legs] == ["P", "P"]
+    assert [l["side"] for l in legs] == ["SELL", "BUY"]
+    assert legs[0]["instrument"]["strike"] - legs[1]["instrument"]["strike"] == 10.0
+    assert s.stop_loss is None and s.time_exit_dte == 21
+
+
+def test_skewed_condor_preset_puts_the_call_further_out_than_the_put():
+    from strategy.client import PRESETS
+    s = CondorStrategy(**PRESETS["skewed_condor"])
+    chain = make_chain(dte=45, iv_rank=None)
+    orders = s.on_chain(chain)
+    assert len(orders) == 1
+    legs = orders[0]["legs"]
+    assert [l["instrument"]["right"] for l in legs] == ["P", "P", "C", "C"]
+    short_put, short_call = legs[0]["instrument"]["strike"], legs[2]["instrument"]["strike"]
+    assert short_call - chain["spot"] > chain["spot"] - short_put
+
+
+def test_risk_per_trade_sizes_the_order_and_the_close_and_pnl_follow_it():
+    from strategy.client import PRESETS
+    s = CondorStrategy(**PRESETS["put_spread"], risk_per_trade=4000.0)
+    open_order = s.on_chain(make_chain(dte=45, iv_rank=None))[0]
+    worst_loss = (10.0 - open_order["limit_price"]) * 100
+    assert open_order["qty"] == int(4000 // worst_loss) > 1
+    assert open_order["qty"] * worst_loss <= 4000
+
+    s.on_execution({"client_order_id": open_order["client_order_id"], "state": "FILLED",
+                    "filled_qty": open_order["qty"], "avg_price": open_order["limit_price"], "ts": 1})
+    close_order = s.on_chain(make_chain(dte=20, iv_rank=None))[0]
+    assert close_order["qty"] == open_order["qty"]
+    s.on_execution({"client_order_id": close_order["client_order_id"], "state": "FILLED",
+                    "filled_qty": close_order["qty"], "avg_price": close_order["limit_price"], "ts": 2})
+    per_contract = (open_order["limit_price"] - close_order["limit_price"]) * 100
+    assert abs(s.closed[0]["pnl"] - per_contract * open_order["qty"]) < 1e-6
+
+
+def test_risk_per_trade_never_goes_below_one_contract():
+    from strategy.client import PRESETS
+    s = CondorStrategy(**PRESETS["put_spread"], risk_per_trade=50.0)
+    assert s.on_chain(make_chain(dte=45, iv_rank=None))[0]["qty"] == 1

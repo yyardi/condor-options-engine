@@ -59,6 +59,7 @@ add_library(engine_core
   src/order_book.cpp
   src/positions.cpp
   src/engine.cpp
+  src/replay.cpp
   src/zmq_edge.cpp
   src/ibkr_order_flow.cpp
 )
@@ -88,6 +89,7 @@ add_executable(engine_tests
   tests/positions_test.cpp
   tests/engine_test.cpp
   tests/mock_gateway_test.cpp
+  tests/replay_test.cpp
   tests/zmq_edge_test.cpp
   tests/ibkr_order_flow_test.cpp
 )

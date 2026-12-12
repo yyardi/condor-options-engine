@@ -21,7 +21,7 @@ import time
 
 import zmq
 
-from strategy.client import CondorStrategy
+from strategy.client import PRESETS, CondorStrategy
 
 log = logging.getLogger("runner")
 
@@ -135,11 +135,28 @@ def main():
     parser.add_argument("--pub", default="tcp://127.0.0.1:5555")
     parser.add_argument("--cmd", default="tcp://127.0.0.1:5556")
     parser.add_argument("--underlying", default="SPY")
-    parser.add_argument("--min-iv-rank", type=float, default=0.5)
+    parser.add_argument("--preset", choices=sorted(PRESETS), default="skewed_condor")
+    parser.add_argument("--min-iv-rank", type=float, default=None,
+                        help="override the preset's IV rank threshold")
+    parser.add_argument("--no-iv-rank", action="store_true",
+                        help="enter even when the chain has no IV rank (live data has none)")
+    parser.add_argument("--equity", type=float, default=100000.0,
+                        help="account size; give the engine the same number")
+    parser.add_argument("--risk-pct", type=float, default=4.0,
+                        help="percent of the account one position may lose at worst; "
+                             "0 trades one contract. The engine rejects orders above 5")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
-    strategy = CondorStrategy(underlying=args.underlying, min_iv_rank=args.min_iv_rank)
+    params = dict(PRESETS[args.preset])
+    if args.min_iv_rank is not None:
+        params["min_iv_rank"] = args.min_iv_rank
+    if args.no_iv_rank:
+        params["require_iv_rank"] = False
+    if args.risk_pct > 0:
+        params["risk_per_trade"] = args.equity * args.risk_pct / 100
+    strategy = CondorStrategy(underlying=args.underlying, **params)
+    log.info("preset %s: %s", args.preset, params or "constructor defaults")
     StrategyRunner(strategy, args.pub, args.cmd).run()
 
 

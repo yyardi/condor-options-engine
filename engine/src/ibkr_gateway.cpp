@@ -74,6 +74,24 @@ std::string leg_key(const std::string& underlying, const std::string& iso_expiry
            std::string(to_string(right));
 }
 
+// Without a paid data subscription TWS sends quotes under the DELAYED_* tick
+// types. Fold them onto the live ones so the handlers have one set of cases.
+::TickType live_tick(::TickType field) {
+    switch (field) {
+        case DELAYED_BID: return BID;
+        case DELAYED_ASK: return ASK;
+        case DELAYED_LAST: return LAST;
+        case DELAYED_CLOSE: return CLOSE;
+        case DELAYED_BID_SIZE: return BID_SIZE;
+        case DELAYED_ASK_SIZE: return ASK_SIZE;
+        case DELAYED_MODEL_OPTION_COMPUTATION: return MODEL_OPTION;
+        case DELAYED_BID_OPTION_COMPUTATION: return BID_OPTION_COMPUTATION;
+        case DELAYED_ASK_OPTION_COMPUTATION: return ASK_OPTION_COMPUTATION;
+        case DELAYED_LAST_OPTION_COMPUTATION: return LAST_OPTION_COMPUTATION;
+        default: return field;
+    }
+}
+
 }  // namespace
 
 struct IbkrGateway::Impl : DefaultEWrapper {
@@ -124,11 +142,13 @@ struct IbkrGateway::Impl : DefaultEWrapper {
         Right right = Right::CALL;
         std::optional<Money> bid, ask;
         std::optional<double> iv, delta, gamma, vega, theta;
+        bool has_model_greeks = false;
         bool done = false;
     };
     std::map<int, SnapshotRow> snapshot_rows;  // req id -> row
 
     std::map<std::string, int> leg_conids;  // leg_key() -> conid
+    bool reported_no_subscription = false;  // error 354 is printed once
 
     struct LiveOrder {
         std::string engine_id;
@@ -167,8 +187,14 @@ struct IbkrGateway::Impl : DefaultEWrapper {
         });
         // wait for TWS to hand out order ids; connection works without it,
         // submit() just rejects until it arrives
-        std::unique_lock<std::mutex> lock(mutex);
-        wait_for(lock, [this] { return next_order_id > 0; });
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            wait_for(lock, [this] { return next_order_id > 0; });
+        }
+        // Only after the first reply: a request sent before the handshake
+        // finishes makes TWS drop the session.
+        std::lock_guard<std::mutex> send_lock(send_mutex);
+        client.reqMarketDataType(config.market_data_type);
         return true;
     }
 
@@ -206,18 +232,31 @@ struct IbkrGateway::Impl : DefaultEWrapper {
             client.reqMktData(tick_req, stock_contract(underlying), "", false, false, nullptr);
         }
 
-        // 3. option chain parameters -> front expiry
-        const std::string expiry_ib = front_expiry(underlying, conid);
-        if (expiry_ib.empty() || !running) return;
+        // 3. option chain parameters -> the expiry to publish
+        const std::string expiry_ib = pick_expiry(underlying, conid);
+        if (!running) return;
+        if (expiry_ib.empty()) {
+            std::fprintf(stderr, "IbkrGateway: no option expiries for %s\n", underlying.c_str());
+            return;
+        }
 
         // 4. wait for a spot price, then pick strikes around it
         const Money spot = wait_for_spot(tick_req);
-        if (spot.units == 0 || !running) return;
+        if (!running) return;
+        if (spot.units == 0) {
+            std::fprintf(stderr, "IbkrGateway: no price for %s\n", underlying.c_str());
+            return;
+        }
 
         // 5. conids for every option of that expiry; keep the window we want
         std::vector<std::pair<Money, Right>> window;  // (strike, right), sorted
-        if (!discover_option_conids(underlying, expiry_ib, spot, window) || window.empty())
+        if (!discover_option_conids(underlying, expiry_ib, spot, window) || window.empty()) {
+            if (running) {
+                std::fprintf(stderr, "IbkrGateway: no option contracts for %s %s\n",
+                             underlying.c_str(), expiry_ib.c_str());
+            }
             return;
+        }
 
         // 6. snapshot loop
         while (running) {
@@ -239,7 +278,7 @@ struct IbkrGateway::Impl : DefaultEWrapper {
         return results.empty() ? 0 : results.front().contract.conId;
     }
 
-    std::string front_expiry(const std::string& underlying, int conid) {
+    std::string pick_expiry(const std::string& underlying, int conid) {
         const int req = request_id();
         {
             std::lock_guard<std::mutex> send_lock(send_mutex);
@@ -262,9 +301,18 @@ struct IbkrGateway::Impl : DefaultEWrapper {
             std::strftime(buf, sizeof buf, "%Y%m%d", &tm_utc);
             return std::string(buf);
         }();
-        for (const std::string& expiry : chosen->expirations)
-            if (expiry >= today) return expiry;
-        return {};
+        std::string best;
+        for (const std::string& expiry : chosen->expirations) {
+            if (expiry < today) continue;
+            if (best.empty()) best = expiry;
+            if (config.target_dte <= 0) {
+                if (expiry < best) best = expiry;
+            } else if (std::abs(days_to_expiry(expiry) - config.target_dte) <
+                       std::abs(days_to_expiry(best) - config.target_dte)) {
+                best = expiry;
+            }
+        }
+        return best;
     }
 
     Money wait_for_spot(int tick_req) {
@@ -304,7 +352,8 @@ struct IbkrGateway::Impl : DefaultEWrapper {
             if (!right) continue;
             const Money strike = Money::from_double(c.strike);
             leg_conids[leg_key(underlying, iso, strike.units, *right)] = c.conId;
-            strikes.insert(strike.units);
+            const std::int64_t step = config.strike_step * Money::from_double(1.0).units;
+            if (step == 0 || strike.units % step == 0) strikes.insert(strike.units);
         }
         contract_results.erase(req);
 
@@ -514,6 +563,7 @@ struct IbkrGateway::Impl : DefaultEWrapper {
     }
 
     void tickPrice(int reqId, ::TickType field, double price, const TickAttrib&) override {
+        field = live_tick(field);
         std::lock_guard<std::mutex> lock(mutex);
         if (auto stock = stock_ticks.find(reqId); stock != stock_ticks.end()) {
             if (price <= 0) return;
@@ -521,6 +571,7 @@ struct IbkrGateway::Impl : DefaultEWrapper {
             if (field == BID) t.bid = Money::from_double(price);
             else if (field == ASK) t.ask = Money::from_double(price);
             else if (field == LAST) t.last = Money::from_double(price);
+            else if (field == CLOSE && t.last.units == 0) t.last = Money::from_double(price);
             else return;
             cv.notify_all();
             if (listener && t.bid.units > 0 && t.ask.units > 0) {
@@ -545,6 +596,7 @@ struct IbkrGateway::Impl : DefaultEWrapper {
     }
 
     void tickSize(int reqId, ::TickType field, Decimal size) override {
+        field = live_tick(field);
         std::lock_guard<std::mutex> lock(mutex);
         if (auto stock = stock_ticks.find(reqId); stock != stock_ticks.end()) {
             const auto value = static_cast<int32_t>(DecimalFunctions::decimalToDouble(size));
@@ -557,9 +609,19 @@ struct IbkrGateway::Impl : DefaultEWrapper {
                                double impliedVol, double delta, double /*optPrice*/,
                                double /*pvDividend*/, double gamma, double vega, double theta,
                                double /*undPrice*/) override {
-        if (tickType != MODEL_OPTION) return;
+        // TWS computes greeks four ways: from its model and from the bid, ask
+        // and last price. The model ones are preferred, but a snapshot often
+        // ends before they arrive, so take the others until they do.
+        tickType = live_tick(tickType);
+        const bool model = tickType == MODEL_OPTION;
+        if (!model && tickType != BID_OPTION_COMPUTATION && tickType != ASK_OPTION_COMPUTATION &&
+            tickType != LAST_OPTION_COMPUTATION)
+            return;
+        if (!unset_to_null(delta)) return;
         std::lock_guard<std::mutex> lock(mutex);
         if (auto row = snapshot_rows.find(reqId); row != snapshot_rows.end()) {
+            if (row->second.has_model_greeks && !model) return;
+            row->second.has_model_greeks = model;
             row->second.iv = unset_to_null(impliedVol);
             row->second.delta = unset_to_null(delta);
             row->second.gamma = unset_to_null(gamma);
@@ -618,6 +680,10 @@ struct IbkrGateway::Impl : DefaultEWrapper {
             return;
         }
         if (errorCode >= 2000 && errorCode < 3000) return;  // informational
+        // "showing delayed data" notices, one per request on an account
+        // without a live data subscription
+        if (errorCode == 10167 || errorCode == 10090) return;
+        if (errorCode == 354 && std::exchange(reported_no_subscription, true)) return;
         std::fprintf(stderr, "IbkrGateway: error id=%d code=%d %s\n", id, errorCode,
                      errorString.c_str());
     }

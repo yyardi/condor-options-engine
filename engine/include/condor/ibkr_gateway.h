@@ -12,12 +12,21 @@ struct IbkrConfig {
     std::string host = "127.0.0.1";
     int port = 7497;      // TWS paper trading; IB Gateway paper is 4002
     int client_id = 7;    // any id not used by another API client
-    // Chain width: this many strikes each side of spot, front expiry only.
+    // Which expiry to publish: the one closest to this many days out.
+    // 0 means the nearest expiry.
+    int target_dte = 0;
+    // Chain width: this many strikes each side of spot.
     int strikes_each_side = 10;
+    // Keep only strikes that are a multiple of this many dollars. 0 keeps all.
+    int strike_step = 0;
     // How often a CHAIN snapshot is assembled and emitted.
     int snapshot_interval_ms = 5000;
     // How long any single TWS request may take before the pipeline gives up.
     int request_timeout_ms = 15000;
+    // 1 live, 2 frozen, 3 delayed, 4 delayed-frozen. 4 gives live data when the
+    // account pays for it, otherwise 15-minute delayed, and the last quotes
+    // when the market is closed.
+    int market_data_type = 4;
 };
 
 // Gateway over the IB TWS API (paper or live, decided by what the configured
