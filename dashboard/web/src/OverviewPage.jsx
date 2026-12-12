@@ -1,4 +1,6 @@
-import { money, signedMoney, time, usePolling } from "./api.js";
+import { ACCOUNT_EQUITY, accountValue, daysToExpiry, isExpired, percent, tradeStats } from "./account.js";
+import { money, shortDate, signedMoney, time, usePolling } from "./api.js";
+import PnlChart from "./components/PnlChart.jsx";
 import PayoffChart from "./components/PayoffChart.jsx";
 import StatCard from "./components/StatCard.jsx";
 import StatusPill from "./components/StatusPill.jsx";
@@ -10,12 +12,20 @@ export default function OverviewPage({ strategyId, onOpenOrders }) {
   const q = encodeURIComponent(strategyId);
   const pos = usePolling(`/positions?strategy_id=${q}`);
   const ord = usePolling(`/orders?strategy_id=${q}&limit=5`);
+  const pnl = usePolling(`/pnl?strategy_id=${q}`);
 
   if (pos.error && !pos.data) return <ErrorState what="positions" error={pos.error} />;
   if (!pos.data) return <div className="empty">Loading…</div>;
 
-  const positions = pos.data.positions;
+  const expired = pos.data.positions.filter((p) => isExpired(p, pos.data.ts));
+  const positions = pos.data.positions.filter((p) => !isExpired(p, pos.data.ts));
   const a = analyze(positions);
+  const realized = pos.data.realized_pnl;
+  const account = accountValue(realized);
+  const trades = tradeStats(pnl.data?.trades ?? []);
+  const history = pnl.data?.history ?? [];
+  const expiry = positions.find((p) => p.instrument.expiry)?.instrument.expiry;
+  const daysLeft = daysToExpiry(expiry, pos.data.ts);
   const orders = ord.data ?? [];
   const open = orders.filter((o) => OPEN_STATES.has(o.state)).length;
 
@@ -23,10 +33,51 @@ export default function OverviewPage({ strategyId, onOpenOrders }) {
     <div className="stack">
       <div className="stats">
         <StatCard
+          label="Account value"
+          value={money(account.value)}
+          footnote={`Started at ${money(ACCOUNT_EQUITY)} · realized only`}
+        />
+        <StatCard
           label="Realized P&L"
-          value={signedMoney(pos.data.realized_pnl)}
-          tone={pos.data.realized_pnl > 0 ? "good" : pos.data.realized_pnl < 0 ? "bad" : undefined}
-          footnote={`Updated ${time(pos.data.ts)}`}
+          value={signedMoney(realized)}
+          tone={realized > 0 ? "good" : realized < 0 ? "bad" : undefined}
+          footnote={`${percent(account.returnPct)} return · as of ${time(pos.data.ts)}`}
+        />
+        <StatCard
+          label="Win rate"
+          value={trades.winRate === null ? "-" : `${Math.round(trades.winRate * 100)}%`}
+          footnote={trades.count ? `${trades.wins} of ${trades.count} closed trades` : "No closed trades yet"}
+        />
+        <StatCard
+          label="Capital at risk"
+          value={a && a.maxLoss !== null ? money(Math.abs(a.maxLoss)) : a ? "Unlimited" : money(0)}
+          footnote={
+            a && a.maxLoss !== null
+              ? `${((Math.abs(a.maxLoss) / account.value) * 100).toFixed(1)}% of the account`
+              : a
+                ? "Undefined risk"
+                : "No open positions"
+          }
+        />
+      </div>
+
+      {history.length > 1 && (
+        <section className="card">
+          <header className="card-head">
+            <div>
+              <h2>Realized P&amp;L over time</h2>
+              <p className="muted">Steps up or down each time a position closes</p>
+            </div>
+          </header>
+          <PnlChart history={history} />
+        </section>
+      )}
+
+      <div className="stats">
+        <StatCard
+          label="Open position"
+          value={expiry ? shortDate(expiry) : "-"}
+          footnote={expiry ? (daysLeft === null ? "Expiry" : `Expires in ${daysLeft} days`) : "Nothing open"}
         />
         <StatCard
           label="Net credit"
@@ -59,6 +110,12 @@ export default function OverviewPage({ strategyId, onOpenOrders }) {
           </div>
         </header>
         {a ? <PayoffChart positions={positions} analysis={a} /> : <div className="empty">No open positions for {strategyId}.</div>}
+        {expired.length > 0 && (
+          <p className="muted note">
+            {expired.length} expired {expired.length === 1 ? "leg is" : "legs are"} left out. The simulated broker does not settle
+            expiries yet, so they stay on the Positions page.
+          </p>
+        )}
       </section>
 
       <section className="card">

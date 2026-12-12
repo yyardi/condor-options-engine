@@ -35,8 +35,8 @@ function ConnectionStatus() {
 
 export default function App() {
   const [page, setPage] = useState("overview");
-  const [strategyInput, setStrategyInput] = useState("condor");
-  const strategyId = strategyInput.trim() || "condor";
+  // One strategy runs at a time. Another id can be viewed with ?strategy=<id>.
+  const strategyId = new URLSearchParams(window.location.search).get("strategy")?.trim() || "condor";
   const current = PAGES.find((p) => p.key === page);
 
   return (
@@ -70,10 +70,10 @@ export default function App() {
         <header className="topbar">
           <h1>{current.label}</h1>
           <div className="topbar-actions">
-            <label className="strategy">
+            <span className="strategy" title="The strategy whose orders and positions are shown">
               <span>Strategy</span>
-              <input value={strategyInput} onChange={(e) => setStrategyInput(e.target.value)} spellCheck="false" />
-            </label>
+              <span className="strategy-id">{strategyId}</span>
+            </span>
             <KillSwitch />
           </div>
         </header>
