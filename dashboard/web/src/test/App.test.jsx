@@ -52,14 +52,22 @@ describe("App", () => {
     expect(screen.getByRole("heading", { level: 1, name: "Orders" })).toBeInTheDocument();
   });
 
-  it("passes the strategy box to every request", async () => {
+  it("shows the strategy as a label and asks the API for it", async () => {
     const { calls } = mockApi({ "/health": HEALTHY, "/positions": POSITIONS, "/orders": ORDERS });
     render(<App />);
-    const input = screen.getByRole("textbox");
-    await userEvent.clear(input);
-    await userEvent.type(input, "spy-puts");
+    await screen.findByText("Realized P&L");
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    expect(screen.getByText("condor", { selector: ".strategy-id" })).toBeInTheDocument();
+    expect(calls.some((c) => c.path === "/positions?strategy_id=condor")).toBe(true);
+  });
+
+  it("views another strategy from ?strategy= in the URL", async () => {
+    window.history.pushState({}, "", "/?strategy=spy-puts");
+    const { calls } = mockApi({ "/health": HEALTHY, "/positions": POSITIONS, "/orders": ORDERS });
+    render(<App />);
     await screen.findByText("Realized P&L");
     expect(calls.some((c) => c.path === "/positions?strategy_id=spy-puts")).toBe(true);
+    window.history.pushState({}, "", "/");
   });
 
   it.each([

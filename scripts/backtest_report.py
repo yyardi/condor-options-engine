@@ -3,10 +3,13 @@
 Usage:
     python scripts/backtest_report.py fixtures/SPY_2025.jsonl
     python scripts/backtest_report.py fixtures/SPY_2025.jsonl --min-iv-rank 0.3 --no-delta-exit
+    python scripts/backtest_report.py fixtures/SPY_2025.jsonl --preset put_spread --slippage 0.5 --commission 0.65
 
 Writes docs/backtest/<fixture name>[_<label>].json and prints a table.
-Every order is assumed to fill at its limit price (mid), so this is
-optimistic on slippage; the point is comparing rules, not predicting returns.
+By default every order fills at its limit price (mid), which is optimistic.
+--slippage moves each fill that fraction of the way from mid to the worst
+quoted price (0.5 = halfway), and --commission charges that many dollars per
+leg per contract on every order.
 """
 
 import argparse
@@ -17,17 +20,37 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from strategy.client import CondorStrategy
+from strategy.client import PRESETS, CondorStrategy
 from strategy.replay import read_jsonl
 
 
-def run(events, **params):
+def run(events, slippage=0.0, commission=0.0, gate=None, **params):
+    """Replay events through the strategy, filling each order on the chain that
+    produced it. gate(chain) -> bool, if given, can veto new entries."""
     s = CondorStrategy(**params)
+    if gate is not None:
+        enter = s._try_enter
+        s._try_enter = lambda chain: enter(chain) if gate(chain) else None
+    entry_fee = {}
     for ev in events:
+        quotes = {(o["strike"], o["right"]): o for o in ev["options"]}
         for order in s.on_chain(ev):
+            half_spread = 0.0
+            for leg in order["legs"]:
+                q = quotes.get((leg["instrument"]["strike"], leg["instrument"]["right"]))
+                half_spread += (q["ask"] - q["bid"]) / 2 if q else 0.0
+            worse = -1 if order["price_type"] == "CREDIT" else 1
+            price = order["limit_price"] + worse * slippage * half_spread
+            fee = commission * len(order["legs"]) * order["qty"]
+            expiry = order["legs"][0]["instrument"]["expiry"]
+            closed_before = len(s.closed)
             s.on_execution({"client_order_id": order["client_order_id"], "state": "FILLED",
-                            "filled_qty": order["qty"], "avg_price": order["limit_price"],
+                            "filled_qty": order["qty"], "avg_price": price,
                             "ts": ev["ts"], "order_id": "sim", "reason": None})
+            if order["price_type"] == "CREDIT":
+                entry_fee[expiry] = fee
+            elif len(s.closed) > closed_before:
+                s.closed[-1]["pnl"] -= fee + entry_fee.pop(expiry, 0.0)
     return s
 
 
@@ -71,6 +94,13 @@ def main():
     parser.add_argument("--call-delta", type=float, default=None, help="short call delta (default: same as put)")
     parser.add_argument("--put-only", action="store_true", help="bull put spread, no call side")
     parser.add_argument("--label", default=None)
+    parser.add_argument("--preset", choices=sorted(PRESETS), default=None,
+                        help="use a named parameter set from strategy/client.py; the rule flags above are ignored")
+    parser.add_argument("--slippage", type=float, default=0.0)
+    parser.add_argument("--commission", type=float, default=0.0)
+    parser.add_argument("--equity", type=float, default=100000.0)
+    parser.add_argument("--risk-pct", type=float, default=0.0,
+                        help="percent of --equity one position may lose at worst; 0 trades one contract")
     args = parser.parse_args()
 
     params = {"min_iv_rank": args.min_iv_rank, "max_short_delta": args.max_short_delta,
@@ -79,8 +109,13 @@ def main():
               "call_delta": args.call_delta, "put_only": args.put_only}
     if args.no_delta_exit:
         params["max_short_delta"] = 1.0  # never fires
+    if args.preset:
+        params = dict(PRESETS[args.preset])
+        args.label = args.label or args.preset
+    if args.risk_pct > 0:
+        params["risk_per_trade"] = args.equity * args.risk_pct / 100
     events = read_jsonl(args.fixture)
-    s = run(events, **params)
+    s = run(events, args.slippage, args.commission, **params)
 
     trades = []
     for t in s.closed:
@@ -93,11 +128,10 @@ def main():
     summary = summarize(trades)
     report = {
         "fixture": os.path.basename(args.fixture),
-        "params": {"min_iv_rank": args.min_iv_rank, "delta_exit": not args.no_delta_exit,
-                   "max_short_delta": params["max_short_delta"], "wing_width": args.wing_width,
-                   "falling_rank": args.falling_rank, "max_positions": args.max_positions,
-                   "time_exit_dte": args.time_exit_dte, "call_delta": args.call_delta,
-                   "put_only": args.put_only},
+        "params": params,
+        "preset": args.preset,
+        "slippage": args.slippage,
+        "commission": args.commission,
         "chains": len(events),
         "chains_with_iv_rank": sum(1 for e in events if e["iv_rank"] is not None),
         "summary": summary,
@@ -113,7 +147,7 @@ def main():
     with open(out, "w") as f:
         json.dump(report, f, indent=2)
 
-    print(f"{report['fixture']}  min_iv_rank={args.min_iv_rank}  max_short_delta={params['max_short_delta']}  wing={args.wing_width}  falling_rank={args.falling_rank}  max_pos={args.max_positions}  time_exit={args.time_exit_dte}")
+    print(f"{report['fixture']}  {args.preset or 'flags'}  {params}  slippage={args.slippage}  commission={args.commission}")
     print(f"{'opened':12}{'closed':12}{'expiry':12}{'credit':>7}{'debit':>7}{'pnl':>8}  reason")
     for t in trades:
         print(f"{t['opened']:12}{t['closed']:12}{t['expiry']:12}{t['credit']:7.2f}{t['debit']:7.2f}{t['pnl']:8.0f}  {t['reason']}")

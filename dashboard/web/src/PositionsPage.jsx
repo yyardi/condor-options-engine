@@ -1,3 +1,4 @@
+import { isExpired } from "./account.js";
 import { money, shortDate, signedMoney, strike, usePolling } from "./api.js";
 import { ErrorState } from "./OverviewPage.jsx";
 
@@ -14,13 +15,17 @@ export default function PositionsPage({ strategyId }) {
       (a.instrument.strike ?? 0) - (b.instrument.strike ?? 0)
   );
 
+  const expiredCount = rows.filter((p) => isExpired(p, data.ts)).length;
+  const live = rows.length - expiredCount;
+
   return (
     <section className="card">
       <header className="card-head">
         <div>
           <h2>Open positions</h2>
           <p className="muted">
-            {rows.length} {rows.length === 1 ? "leg" : "legs"} · realized P&amp;L {signedMoney(data.realized_pnl)}
+            {live} {live === 1 ? "leg" : "legs"} · realized P&amp;L {signedMoney(data.realized_pnl)}
+            {expiredCount > 0 && ` · ${expiredCount} expired, not settled`}
           </p>
         </div>
       </header>
@@ -53,7 +58,10 @@ export default function PositionsPage({ strategyId }) {
                       <span className={`tag tag-${type.toLowerCase()}`}>{type}</span>
                     </div>
                   </td>
-                  <td className="muted">{shortDate(i.expiry)}</td>
+                  <td className="muted">
+                    {shortDate(i.expiry)}
+                    {isExpired(p, data.ts) && <span className="tag tag-expired">Expired</span>}
+                  </td>
                   <td>
                     <span className={`side ${p.qty < 0 ? "side-short" : "side-long"}`}>{p.qty < 0 ? "Short" : "Long"}</span>
                   </td>

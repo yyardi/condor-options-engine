@@ -1,3 +1,4 @@
+import { maxDrawdown, percent, tradeStats } from "./account.js";
 import { money, shortDate, signedMoney, strike, time, usePolling } from "./api.js";
 import PnlChart from "./components/PnlChart.jsx";
 import StatCard from "./components/StatCard.jsx";
@@ -48,6 +49,8 @@ export default function PnlPage({ strategyId }) {
   if (!data) return <div className="empty">Loading P&amp;L…</div>;
 
   const s = summarize(data.trades);
+  const t = tradeStats(data.trades);
+  const dd = maxDrawdown(data.history);
 
   return (
     <div className="stack">
@@ -73,6 +76,22 @@ export default function PnlPage({ strategyId }) {
           value={s.average === null ? "-" : signedMoney(s.average)}
           tone={s.average === null ? undefined : tone(s.average)}
           footnote={s.count ? "Realized P&L / closed condors" : undefined}
+        />
+      </div>
+
+      <div className="stats">
+        <StatCard
+          label="Profit factor"
+          value={t.profitFactor === null ? "-" : t.profitFactor.toFixed(1)}
+          footnote="Dollars won per dollar lost"
+        />
+        <StatCard label="Average win" value={t.avgWin === null ? "-" : signedMoney(t.avgWin)} tone={t.avgWin ? "good" : undefined} footnote={`${t.wins} winning ${t.wins === 1 ? "trade" : "trades"}`} />
+        <StatCard label="Average loss" value={t.avgLoss === null ? "-" : signedMoney(t.avgLoss)} tone={t.avgLoss ? "bad" : undefined} footnote={`${t.losses} losing ${t.losses === 1 ? "trade" : "trades"}`} />
+        <StatCard
+          label="Max drawdown"
+          value={dd.dollars ? signedMoney(dd.dollars) : money(0)}
+          tone={dd.dollars ? "bad" : undefined}
+          footnote={dd.dollars ? `${percent(dd.pct)} of the account, realized` : "No fall from a high yet"}
         />
       </div>
 

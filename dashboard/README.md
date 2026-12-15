@@ -7,7 +7,7 @@ Web dashboard for watching the engine. Four pieces, all following `interface.md`
 | `docker-compose.yml` | Postgres 16 with [`docs/schema.sql`](../docs/schema.sql) applied on first start |
 | `api/subscriber.py` | ZeroMQ `SUB` on the engine's PUB socket (`tcp://127.0.0.1:5555`); writes `EXECUTION.*` and `POSITION.*` messages to Postgres |
 | `api/main.py` | FastAPI app serving orders, positions, fills, events and P&L from Postgres, and `POST /kill`, which sends `KILL` to the engine's command socket (`tcp://127.0.0.1:5556`) |
-| `web/` | Vite + React dashboard: Overview (summary, payoff chart), Positions, Orders and P&L pages, refreshing every 2 seconds, and a kill switch in the top bar |
+| `web/` | Vite + React dashboard: Overview (account value, return, win rate, capital at risk, payoff chart), Positions, Orders and P&L pages, refreshing every 2 seconds, and a kill switch in the top bar |
 
 `api/fake_engine.py` stands in for the engine's ZeroMQ edge so the whole thing can be tried before the C++ engine publishes for real. It plays one session (open the interface.md condor, a risk rejection, close it for +$25, open a second condor, leave one order resting) and answers `KILL` like the engine does: every open order goes to `CANCEL_REQUESTED`, then `CANCELLED`.
 
@@ -69,6 +69,12 @@ npm run dev
 ```
 
 Open http://localhost:5173. Set `VITE_API_URL` if the API is not on `http://localhost:8000`.
+
+Account value is starting equity plus realized P&L. Starting equity is `VITE_ACCOUNT_EQUITY` (default 100000); give the engine and the runner the same number with `--equity`. Open positions are not marked to market, because the dashboard stores no quotes.
+
+The page shows the strategy `condor`. To view another one, add `?strategy=<id>` to the URL.
+
+The simulated broker does not settle expiries, so a position that was never closed stays in the book after it expires. The dashboard marks those legs as expired and leaves them out of the payoff chart and capital at risk.
 
 ## Tests
 
