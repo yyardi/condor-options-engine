@@ -9,7 +9,7 @@ The same engine runs in two modes:
 
 Most retail tools use one program to backtest and a different one to trade, so the backtest tells you little about the live system. In Condor the strategy, risk checks and order handling are the same code in both modes. Only the gateway is swapped.
 
-CS222 team project, Fall 2026.
+CS222 team project, Fall 2026. [Watch the final presentation and demo](https://mediaspace.illinois.edu/media/t/1_f3771ji4) (15 minutes).
 
 ## Architecture
 
