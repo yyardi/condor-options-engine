@@ -1,13 +1,13 @@
 # Condor
 
-Condor is an options trading engine for iron condors on SPY. A C++ engine takes market data from a broker or from a recorded file, checks every order against risk limits, tracks orders and positions, and publishes what happened. A Python strategy decides what to trade. A web dashboard shows orders, positions and P&L while it runs.
+Condor trades iron condors on SPY. A C++ engine takes option quotes from a recorded file or from Interactive Brokers, runs risk checks on every order, tracks orders and positions, and publishes what happened. A Python strategy picks the trades. A web dashboard shows the account while it runs.
 
-It runs in two modes with the same engine code:
+The same engine runs in two modes:
 
-- **Replay.** A year of recorded SPY option quotes is played through the engine and a simulated broker fills the orders. This is how we backtest.
-- **Paper trading.** The engine connects to Interactive Brokers' Trader Workstation, streams live option chains, and sends orders to a paper account.
+- **Replay**: plays a year of recorded SPY option quotes through a simulated broker. This is the backtest.
+- **Paper trading**: connects to Interactive Brokers' Trader Workstation (TWS) and sends orders to a paper account.
 
-We built it because retail tools for this either backtest or trade, with different code for each, so a backtest says little about what the live system will do. Here the strategy, the risk checks and the order handling are the same program in both modes. Only the gateway changes.
+Most retail tools use one program to backtest and a different one to trade, so the backtest tells you little about the live system. In Condor the strategy, risk checks and order handling are the same code in both modes. Only the gateway is swapped.
 
 CS222 team project, Fall 2026.
 
@@ -46,7 +46,7 @@ flowchart LR
     API -- "KILL, 5556" --> Z
 ```
 
-Every message between the parts is defined in [interface.md](interface.md). That file is the contract: each of us built against it before the other parts existed.
+Every message between the parts is defined in [interface.md](interface.md). We each built against that file before the other parts existed.
 
 | Component | What it does | Talks to | Built with | Owner |
 |---|---|---|---|---|
@@ -57,9 +57,9 @@ Every message between the parts is defined in [interface.md](interface.md). That
 | Data and backtest (`scripts/`, `fixtures/`, `analytics/`) | Pulls end-of-day option quotes from ThetaData, computes implied vol and greeks, and writes the replay files. Backtest and stress test scripts replay the strategy without the engine. | Produces the files `MockGateway` and the strategy read. | Python, NumPy | Shri, Sumanth (Black-Scholes) |
 | Dashboard (`dashboard/`) | A subscriber stores every execution and position message. The API serves orders, positions, fills and P&L, and has a kill switch that cancels every open order. The web app shows them, refreshing every 2 seconds. | Subscribes to the engine on 5555, sends `KILL` on 5556. | Python, FastAPI, Postgres, React, Vite, Docker | Saadi |
 
-## Install and run
+## Setup
 
-Needs: a C++20 compiler, CMake 3.14+, Python 3.10+, Node 18+, Docker. Tested on macOS. CMake downloads the C++ dependencies on the first build.
+You need a C++20 compiler, CMake 3.14+, Python 3.10+, Node 18+ and Docker. Tested on macOS. CMake downloads the C++ libraries on the first build.
 
 ```bash
 git clone https://github.com/yyardi/condor-options-engine.git && cd condor-options-engine
@@ -77,7 +77,9 @@ cd dashboard/api && python3 -m venv .venv && .venv/bin/pip install -r requiremen
 cd dashboard/web && npm install && cd ../..
 ```
 
-Run a year of replay with the dashboard. Each command stays running, so use one terminal per command:
+## Run the replay
+
+Each command stays running, so give each its own terminal. Run them from the repo root, in this order.
 
 ```bash
 cd dashboard && docker compose up -d
@@ -103,9 +105,52 @@ cd dashboard/web && npm run dev
 dashboard/api/.venv/bin/python -m strategy.runner
 ```
 
-Open http://localhost:5173. The engine waits for the strategy, replays 475 chains, and prints `replay done`.
+Open http://localhost:5173. The engine waits for the strategy, replays 475 chains, and prints `replay done`. Add `--delay-ms 150` to the engine to watch it at a slower pace.
 
-[docs/running.md](docs/running.md) has the rest: paper trading against IBKR, wiping the database, ports, and what to do when a port is taken.
+## Run against Interactive Brokers (paper)
+
+You need an Interactive Brokers account, which comes with a paper trading login, and the TWS desktop app:
+
+- Download TWS: https://www.interactivebrokers.com/en/trading/tws.php
+- TWS API documentation: https://interactivebrokers.github.io/
+
+One-time setup:
+
+1. Open TWS and log in with the **paper** username.
+2. In Global Configuration, API, Settings: turn on "Enable ActiveX and Socket Clients", turn off "Read-Only API", and set the socket port to 7497.
+3. Download the TWS API source and rebuild the engine with it:
+
+```bash
+scripts/fetch_tws_api.sh
+```
+
+```bash
+cmake -S engine -B engine/build -DCONDOR_WITH_IBKR=ON && cmake --build engine/build -j8
+```
+
+Start the dashboard the same way as for the replay (the first four commands above). Then:
+
+```bash
+./engine/build/engine --ibkr --port 7497
+```
+
+Wait for `connected to TWS on port 7497`, then start the strategy. This is the command that sends an order:
+
+```bash
+dashboard/api/.venv/bin/python -m strategy.runner
+```
+
+Within about a minute the strategy prints `CREATE_ORDER`, then `NEW`, `SENT` and `ACKED`. The same four-leg order shows up in TWS and on the dashboard.
+
+Things to know:
+
+- Orders only fill during market hours, 8:30 to 3:00 Central.
+- Without a market data subscription the quotes are 15 minutes delayed, so the limit price can sit unfilled.
+- If the engine prints error 10197, the live IBKR login is open somewhere else (phone app, browser, another TWS). Log that out and restart the engine.
+- Restart the engine each time you restart the strategy. The engine does not reconnect if TWS closes.
+- Pass the same `--equity` to the engine and the strategy to match your account size. The default is 100000.
+
+[docs/running.md](docs/running.md) has every command in one place, plus ports, wiping the database and the backtest scripts.
 
 ## Tests
 
@@ -117,7 +162,7 @@ ctest --test-dir engine/build --output-on-failure
 python3 -m pytest strategy
 ```
 
-The engine has 178 tests and the strategy has 50. The dashboard has its own tests and an end-to-end script, described in [dashboard/README.md](dashboard/README.md).
+The engine has 178 tests and the strategy has 50. The dashboard API has 56 and the web app has 61; see [dashboard/README.md](dashboard/README.md). CI runs 7 jobs on every pull request, including an end-to-end run.
 
 ## Backtest results
 
@@ -131,9 +176,9 @@ Dollars per one contract of each leg, on real 2024 and 2025 SPY option quotes, a
 
 ![Result as the call moves away from the price](docs/img/call_side.png)
 
-The condor we first specified lost money. Most of the loss was on the call side, because the index drifts up and a call the same distance away as the put gets hit more often. The default now sells the call much further out. [docs/strategy_research.md](docs/strategy_research.md) has the method, a 19-year stress test, and the limits of these numbers. In short: two up years are not proof, and over 19 simulated years only the put spread stays positive.
+The condor we first specified lost money, mostly on the call side. SPY drifts up, so a call the same distance from the price as the put gets hit more often. The default now sells the call much further out.
 
-Sized to a $100,000 account (each position's worst-case loss is 4% of it), the account moves far less than the index:
+Sized to a $100,000 account, with each position's worst-case loss at 4% of it:
 
 | | 2024 return | 2024 max drawdown | 2025 return | 2025 max drawdown |
 |---|---|---|---|---|
@@ -143,16 +188,21 @@ Sized to a $100,000 account (each position's worst-case loss is 4% of it), the a
 
 ![Account value against SPY](docs/img/account_vs_spy_real.png)
 
-Only about 12% of the account is at risk at any time, which is where most of the stability comes from. The research note has the same comparison for 2008 to 2026.
+The strategy does not beat holding SPY. It makes a small return with a much smaller drawdown, because only about 12% of the account is at risk at a time. Two up years are not proof of anything, so [docs/strategy_research.md](docs/strategy_research.md) also runs 19 simulated years. Over those, only the put spread stays positive.
 
-## Current state and limits
+## What works and what doesn't
 
-- Replay mode works end to end: engine, strategy, dashboard.
-- IBKR mode connects, streams delayed option chains with greeks, and the strategy builds an order from them. Sending that order to the paper account has not been run yet.
-- The paper account has no real-time data subscription, so live quotes are 15 minutes delayed.
-- Live chains carry no IV rank, since that needs a year of stored history. The live strategy runs without that filter.
-- The simulated broker fills at the mid price and does not settle options at expiry. The strategy closes every position before expiry, so this only matters for positions still open when a replay file ends.
-- The engine does not reconnect to IBKR on its own if TWS drops.
+Works:
+
+- Replay end to end: engine, strategy, dashboard, kill switch.
+- IBKR paper: live option chains with greeks, and an iron condor order sent to the paper account and acknowledged by the broker (first run Dec 14, 2026).
+
+Limits:
+
+- No fill has happened on IBKR yet. The one live order sat at its limit until the close.
+- The kill switch has only been run in replay, not against IBKR.
+- Live chains have no IV rank, since that needs a year of stored history. The live strategy runs without that filter.
+- The simulated broker fills at the mid price and does not settle options at expiry.
 - The dashboard's orders page shows quantity and limit price as blank. The execution message does not carry them yet.
 
 ## Team

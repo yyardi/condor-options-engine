@@ -92,7 +92,7 @@ The engine prints `replay done: 475 chains, N orders` when the file ends. An ord
 
 ## Mode B: live against an IBKR paper account
 
-TWS must be open and logged into the paper account, with these set under Global Configuration, API, Settings: "Enable ActiveX and Socket Clients" on, "Read-Only API" off, socket port 7497.
+TWS ([download](https://www.interactivebrokers.com/en/trading/tws.php)) must be open and logged into the paper account, with these set under Global Configuration, API, Settings: "Enable ActiveX and Socket Clients" on, "Read-Only API" off, socket port 7497.
 
 5. Engine. Prints `connected to TWS on port 7497`.
 
@@ -100,13 +100,31 @@ TWS must be open and logged into the paper account, with these set under Global 
 ./engine/build/engine --ibkr --port 7497
 ```
 
-6. Strategy. This is the step that sends an order. `--no-iv-rank` is needed because live chains carry no IV rank.
+6. Strategy. This is the step that sends an order.
 
 ```bash
-dashboard/api/.venv/bin/python -m strategy.runner --no-iv-rank
+dashboard/api/.venv/bin/python -m strategy.runner
 ```
 
 Orders only fill during market hours (8:30 to 3:00 Central). The engine publishes one expiry, the one closest to 45 days out; change it with `--dte`.
+
+To match a paper account of another size, give both the same `--equity`. For a $1,000,000 account trading 4 contracts:
+
+```bash
+./engine/build/engine --ibkr --port 7497 --equity 1000000
+```
+
+```bash
+dashboard/api/.venv/bin/python -m strategy.runner --equity 1000000 --risk-pct 0.4
+```
+
+The dashboard reads its account size from `VITE_ACCOUNT_EQUITY` (see `dashboard/README.md`).
+
+If something goes wrong:
+
+- `code=10197 No market data during competing live session`: the live IBKR login is open somewhere else (phone app, browser, another TWS). Log it out and restart the engine.
+- `RISK_REJECTED` with `DUPLICATE_ID` right after starting the strategy: the engine still has orders from an earlier run. Restart the engine, then the strategy.
+- The engine does not reconnect if TWS closes. Log back in and restart it.
 
 ## Backtest without the engine
 
